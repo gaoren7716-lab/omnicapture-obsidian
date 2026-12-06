@@ -6,96 +6,105 @@ CONFIG_PATH = Path(__file__).resolve().parent.parent / "config.json"
 THEMES = {
     "dark": {
         "name": "dark",
-        "label": "深色石墨",
-        "bg_root": "#1E2028",          # 温暖深石墨灰 (Apple macOS Sequoia 质感)
-        "bg_outer_border": "#363948",  # 外边框微描边
-        "bg_card": "#272A36",          # 悬浮卡片层
-        "bg_input": "#181920",         # 凹槽输入区 (柔和深邃而不死黑)
-        "input_border": "#343746",     # 输入框边缘
-        "text_primary": "#FFFFFF",     # 纯白一级标题 (超高清晰度)
-        "text_body": "#F2F4FC",        # 高清正文
-        "text_secondary": "#A6A9BC",   # 次级文字
-        "text_muted": "#7A7E94",       # 占位/热键提示
-        "accent_blue": "#0A84FF",      # 苹果蓝
-        "accent_blue_hover": "#0071E3",
-        "accent_green": "#34C759",     # 苹果精炼翡翠绿 (柔和高端，非死板荧光绿)
-        "accent_green_hover": "#30B752",
-        "accent_orange": "#FF9F0A",    # 苹果橙
-        "tag_bg": "#2E3140",           # 药丸标签常态底色
-        "tag_hover": "#3A3D50",
-        "tag_fg": "#88BCFF",           # 标签字
-        "tag_active_bg": "#0A84FF",    # 激活药丸底色
-        "tag_active_hover": "#0071E3",
-        "tag_active_fg": "#FFFFFF",    # 激活药丸字
-        "btn_pill_bg": "#34C759",      # 提交药丸主色
-        "btn_pill_hover": "#30B752",
+        "label": "深曜石",
+        "bg_root": "#141519",          # Raycast / Linear 深曜石基底
+        "bg_outer_border": "#2A2D38",  # 极细 1px 发丝外描边
+        "bg_card": "#1C1E26",          # 微抬浮层卡片
+        "bg_input": "#0F1014",         # 深邃内凹输入槽
+        "input_border": "#262934",     # 输入框细腻描边
+        "divider": "#232630",          # 1px 分割线
+        "text_primary": "#F4F5F8",     # 柔和极清主标题
+        "text_body": "#E2E4EC",        # 正文高对比度
+        "text_secondary": "#9498A8",   # 次级引用/说明
+        "text_muted": "#626779",       # 状态栏提示
+        "accent_blue": "#3B82F6",      # 克制现代蓝
+        "accent_blue_hover": "#2563EB",
+        "accent_green": "#22C55E",     # 优雅翡翠绿
+        "accent_green_hover": "#16A34A",
+        "accent_orange": "#F59E0B",    # 琥珀提示色
+        "tag_bg": "#1F222C",           # 标签常态底
+        "tag_hover": "#282C3A",
+        "tag_fg": "#93C5FD",
+        "tag_active_bg": "#3B82F6",    # 激活态
+        "tag_active_hover": "#2563EB",
+        "tag_active_fg": "#FFFFFF",
+        "btn_pill_bg": "#3B82F6",      # 主动作按钮 (现代蓝，比大块荧光绿更高级)
+        "btn_pill_hover": "#2563EB",
         "btn_pill_fg": "#FFFFFF",
-        "btn_primary_bg": "#0A84FF",
-        "btn_primary_hover": "#0071E3",
+        "btn_primary_bg": "#2563EB",
+        "btn_primary_hover": "#1D4ED8",
         "btn_primary_fg": "#FFFFFF",
-        "btn_neutral_bg": "#2E3140",   # 中性功能胶囊底
-        "btn_neutral_hover": "#3A3D50",
-        "btn_neutral_fg": "#E8EAF5",
-        "close_idle_bg": "#2E3140",
-        "close_idle_fg": "#C4C7D8",
-        "close_hover_bg": "#FF453A",
+        "btn_neutral_bg": "#222530",   # 次级幽灵胶囊
+        "btn_neutral_hover": "#2D3140",
+        "btn_neutral_border": "#313545",
+        "btn_neutral_fg": "#D8DCE8",
+        "close_idle_bg": "#222530",
+        "close_idle_fg": "#9498A8",
+        "close_hover_bg": "#EF4444",
         "close_hover_fg": "#FFFFFF",
-        "close_press_bg": "#D70015",
-        "theme_toggle_icon": "☀️ 浅色模式",
+        "close_press_bg": "#DC2626",
+        "theme_toggle_icon": "☀ 浅色",
     },
     "light": {
         "name": "light",
-        "label": "银白晨露",
-        "bg_root": "#F2F2F7",          # 苹果官方系统浅灰
-        "bg_outer_border": "#D1D1D6",  # 细腻浅灰边框
-        "bg_card": "#FFFFFF",          # 纯净白卡片
-        "bg_input": "#FFFFFF",         # 纯净白输入卡
-        "input_border": "#E5E5EA",     # 输入框边缘
-        "text_primary": "#111113",     # 深黑一级标题 (高清晰度)
-        "text_body": "#1D1D1F",        # 极清晰正文
-        "text_secondary": "#48484A",   # 次级文字
-        "text_muted": "#8E8E93",       # 占位/热键
-        "accent_blue": "#007AFF",      # 苹果官方蓝
-        "accent_blue_hover": "#0068D6",
-        "accent_green": "#34C759",     # 苹果官方绿
-        "accent_green_hover": "#2DB84D",
-        "accent_orange": "#FF9500",    # 苹果官方橙
-        "tag_bg": "#E5E5EA",           # 药丸浅灰底
-        "tag_hover": "#DADAE0",
-        "tag_fg": "#0066CC",
-        "tag_active_bg": "#007AFF",
-        "tag_active_hover": "#0068D6",
+        "label": "瓷白晨光",
+        "bg_root": "#F5F6F8",          # Apple 瓷白晨光基底
+        "bg_outer_border": "#D6D9E0",  # 极细浅灰外描边
+        "bg_card": "#FFFFFF",          # 纯净白浮层卡
+        "bg_input": "#FFFFFF",         # 纯白输入区
+        "input_border": "#E1E4EB",     # 细腻框线
+        "divider": "#E5E7EE",          # 1px 分割线
+        "text_primary": "#111827",     # 深墨标题
+        "text_body": "#1F2937",        # 极清正文
+        "text_secondary": "#4B5563",   # 次级说明
+        "text_muted": "#9CA3AF",       # 状态栏提示
+        "accent_blue": "#2563EB",      # 苹果现代蓝
+        "accent_blue_hover": "#1D4ED8",
+        "accent_green": "#16A34A",
+        "accent_green_hover": "#15803D",
+        "accent_orange": "#D97706",
+        "tag_bg": "#EAECEF",
+        "tag_hover": "#DFE2E8",
+        "tag_fg": "#1D4ED8",
+        "tag_active_bg": "#2563EB",
+        "tag_active_hover": "#1D4ED8",
         "tag_active_fg": "#FFFFFF",
-        "btn_pill_bg": "#34C759",
-        "btn_pill_hover": "#2DB84D",
+        "btn_pill_bg": "#2563EB",
+        "btn_pill_hover": "#1D4ED8",
         "btn_pill_fg": "#FFFFFF",
-        "btn_primary_bg": "#007AFF",
-        "btn_primary_hover": "#0068D6",
+        "btn_primary_bg": "#3B82F6",
+        "btn_primary_hover": "#2563EB",
         "btn_primary_fg": "#FFFFFF",
-        "btn_neutral_bg": "#E5E5EA",
-        "btn_neutral_hover": "#DADAE0",
-        "btn_neutral_fg": "#1D1D1F",
-        "close_idle_bg": "#E5E5EA",
-        "close_idle_fg": "#48484A",
-        "close_hover_bg": "#FF3B30",
+        "btn_neutral_bg": "#EAECEF",
+        "btn_neutral_hover": "#DFE2E8",
+        "btn_neutral_border": "#D1D5DB",
+        "btn_neutral_fg": "#1F2937",
+        "close_idle_bg": "#EAECEF",
+        "close_idle_fg": "#4B5563",
+        "close_hover_bg": "#EF4444",
         "close_hover_fg": "#FFFFFF",
-        "close_press_bg": "#D70015",
-        "theme_toggle_icon": "🌙 深色模式",
+        "close_press_bg": "#DC2626",
+        "theme_toggle_icon": "☾ 深色",
     }
 }
 
+
 class ThemeManager:
     _current_theme = "dark"
+    _cached_mtime = None
 
     @classmethod
     def load_theme(cls) -> dict:
         try:
             if CONFIG_PATH.exists():
-                with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-                    cfg = json.load(f)
-                    theme_key = cfg.get("theme", "dark")
-                    if theme_key in THEMES:
-                        cls._current_theme = theme_key
+                mtime = CONFIG_PATH.stat().st_mtime
+                if cls._cached_mtime != mtime:
+                    with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+                        cfg = json.load(f)
+                        theme_key = cfg.get("theme", "dark")
+                        if theme_key in THEMES:
+                            cls._current_theme = theme_key
+                    cls._cached_mtime = mtime
         except Exception:
             pass
         return THEMES[cls._current_theme]
@@ -120,8 +129,10 @@ class ThemeManager:
             cfg["theme"] = theme_name
             with open(CONFIG_PATH, "w", encoding="utf-8") as f:
                 json.dump(cfg, f, ensure_ascii=False, indent=2)
+            cls._cached_mtime = CONFIG_PATH.stat().st_mtime
         except Exception:
             pass
+
 
 def make_window_draggable(window, *handles):
     """
@@ -156,7 +167,6 @@ def make_window_draggable(window, *handles):
             screen_w = window.winfo_screenwidth()
             screen_h = window.winfo_screenheight()
 
-            # 确保窗口右上角关闭按钮与顶部标题栏始终保留在屏幕可达区域内
             min_x = -w + 80
             max_x = screen_w - 80
             min_y = 0

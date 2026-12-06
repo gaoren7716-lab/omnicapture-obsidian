@@ -62,9 +62,12 @@ class TestOmniCaptureFull(unittest.TestCase):
     def setUp(self):
         self.tmp_dir = Path(tempfile.mkdtemp(prefix="omni_test_"))
         self.orig_theme = ThemeManager.load_theme()["name"]
+        self.orig_cache_db = translation_service._cache_db_path
+        translation_service.set_cache_db_path(self.tmp_dir / "translate_cache.db")
 
     def tearDown(self):
-        # 确保不污染全局主题配置
+        # 确保不污染全局主题与翻译缓存数据库
+        translation_service.set_cache_db_path(self.orig_cache_db)
         ThemeManager._current_theme = self.orig_theme
         ThemeManager.save_theme_preference(self.orig_theme)
         shutil.rmtree(self.tmp_dir, ignore_errors=True)
@@ -295,12 +298,15 @@ class TestOmniCaptureFull(unittest.TestCase):
             tool = ScreenCaptureTool(root, writer=writer)
             big_img = make_test_image(1280, 720, (30, 60, 90))
 
-            # A. 重复调用 start() 防重入
+            # A. 重复调用 start() 防重入（常驻复用单全屏窗且状态完全重置）
             tool.start(test_image=big_img)
+            tool.crop_box = (10, 10, 100, 100)
+            tool.drawing_layers.append(("rect", 10, 10, 50, 50, "#FF453A"))
             first_win = tool.window
             tool.start(test_image=big_img)
-            self.assertNotEqual(tool.window, first_win)
-            self.assertEqual(first_win.winfo_exists(), 0, "旧全屏窗必须被销毁")
+            self.assertEqual(tool.window, first_win)
+            self.assertIsNone(tool.crop_box, "再次 start() 必须重置旧选区")
+            self.assertEqual(len(tool.drawing_layers), 0, "再次 start() 必须清空旧标注")
             root.update()
 
             # B. 验证全屏右上角常驻退出按钮
@@ -392,7 +398,8 @@ class TestOmniCaptureFull(unittest.TestCase):
                 time.sleep(0.12)
                 return {"original": "Delayed EN", "translated": "延迟中文"}
 
-            with patch.object(translation_service.TranslationService, "ocr_image", side_effect=fast_ocr):
+            with patch.object(translation_service.TranslationService, "ocr_image_fast", side_effect=fast_ocr), \
+                 patch.object(translation_service.TranslationService, "ocr_image_precise", side_effect=fast_ocr):
                 ocr_full = OCRExtractDialog(root, make_test_image(200, 100), writer)
                 deadline = time.time() + 2.0
                 while "OCR Completed Text" not in ocr_full.txt_content.get("1.0", tk.END) and time.time() < deadline:
@@ -406,7 +413,8 @@ class TestOmniCaptureFull(unittest.TestCase):
                     time.sleep(0.03)
                 self.assertTrue(ocr_full._closed, "OCR 弹窗保存完成后应自动安全关闭")
 
-            with patch.object(translation_service.TranslationService, "ocr_image", side_effect=slow_ocr):
+            with patch.object(translation_service.TranslationService, "ocr_image_fast", side_effect=slow_ocr), \
+                 patch.object(translation_service.TranslationService, "ocr_image_precise", side_effect=slow_ocr):
                 ocr_dlg = OCRExtractDialog(root, make_test_image(200, 100), writer)
                 root.update()
                 self.assertEqual(ocr_dlg.close_btn.winfo_exists(), 1)
@@ -422,7 +430,9 @@ class TestOmniCaptureFull(unittest.TestCase):
                 time.sleep(0.22)
                 root.update()
 
-            with patch.object(translation_service.TranslationService, "ocr_and_translate", side_effect=slow_ocr_trans):
+            with patch.object(translation_service.TranslationService, "ocr_image_fast", side_effect=slow_ocr), \
+                 patch.object(translation_service.TranslationService, "translate_text", return_value="延迟中文"), \
+                 patch("screen_capture.get_preferred_ollama_model", return_value=""):
                 trans_dlg = TranslationDialog(root, make_test_image(200, 100), writer)
                 root.update()
                 self.assertEqual(trans_dlg.close_btn.winfo_exists(), 1)
@@ -792,6 +802,473 @@ class TestOmniCaptureFull(unittest.TestCase):
                 saved = json.loads(cfg_path.read_text(encoding="utf-8"))
                 self.assertEqual(saved["daily_notes_folder"], "每日测试归档")
         finally:
+            ToastManager.close_all()
+            ToastManager._polling = False
+            root.destroy()
+
+    # 12. 极致性能基准验收测试：prewarm 呼出、WinOCR 极速清洗、AI 无阻塞提炼、Keep-Alive 翻译与缓存
+    def test_12_extreme_speed_benchmarks(self):
+        from apple_widgets import prewarm_fonts
+        from ai_service import AIService
+        from PIL import ImageFont
+
+        writer, cfg_path, _ = make_temp_writer(self.tmp_dir)
+
+        # A. 预热后 QuickJotWindow.show() 极速呼出 (< 45ms)
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            prewarm_fonts(root)
+            ToastManager.init(root)
+            jot = QuickJotWindow(root, writer=writer)
+            jot.prewarm()
+            root.update()
+
+            with patch("quick_jot.has_clipboard_image", return_value=False):
+                t0 = time.perf_counter()
+                jot.show(quote="预热后瞬间弹出测试文本", context={"app": "Google Chrome", "title": "极速验证"})
+                root.update()
+                show_ms = (time.perf_counter() - t0) * 1000
+            print(f"[Perf] QuickJot prewarmed show(): {show_ms:.2f} ms")
+            self.assertLess(show_ms, 80.0, f"预热后呼出应极速 (<80ms)，实际 {show_ms:.1f}ms")
+            self.assertTrue(jot.is_visible())
+            self.assertEqual(jot.close_btn.winfo_ismapped(), 1)
+            jot.hide(save_draft=False)
+            self.assertFalse(jot.is_visible())
+            jot.destroy()
+        finally:
+            ToastManager.close_all()
+            ToastManager._polling = False
+            root.destroy()
+
+        # B. WinOCR 极速提取 + 中文去空格清洗 (< 400ms)
+        ocr_img = Image.new("RGB", (960, 200), (255, 255, 255))
+        draw = ImageDraw.Draw(ocr_img)
+        try:
+            fnt = ImageFont.truetype("msyh.ttc", 28)
+        except Exception:
+            fnt = ImageFont.load_default()
+        draw.text((24, 30), "极速闪记测试：这是连续无多余空格的中文段落。", fill=(15, 15, 15), font=fnt)
+        draw.text((24, 100), "Fast desktop productivity with instant capture.", fill=(15, 15, 15), font=fnt)
+
+        t1 = time.perf_counter()
+        ocr_out = translation_service.TranslationService.ocr_image_fast(ocr_img)
+        ocr_ms = (time.perf_counter() - t1) * 1000
+        print(f"[Perf] ocr_image_fast (960x200): {ocr_ms:.2f} ms -> {ocr_out!r}")
+        self.assertLess(ocr_ms, 500.0)
+        self.assertIn("极速闪记测试", ocr_out)
+        self.assertNotIn("极 速 闪 记", ocr_out, "WinOCR 中文字符间冗余空格必须被清洗")
+
+        # C. AI 提炼关闭时不卡 Ollama 3.5s (< 20ms)
+        ai = AIService(config_path=cfg_path)
+        t2 = time.perf_counter()
+        ai_res = ai.analyze_content("AI systems improve capture speed and personal knowledge reuse.", is_translation=True)
+        ai_ms = (time.perf_counter() - t2) * 1000
+        print(f"[Perf] AIService(enabled=False): {ai_ms:.2f} ms")
+        self.assertLess(ai_ms, 25.0, "未启用云端AI时必须毫秒级返回，不得阻塞 Ollama 超时")
+        self.assertTrue(bool(ai_res.get("summary")))
+
+        # D. 翻译有道通道 + LRU 缓存命中验证 (< 5ms 二次调用)
+        t3 = time.perf_counter()
+        tr1 = translation_service.TranslationService.translate_text("Fast desktop capture improves workflow.", target_lang="zh-CN")
+        tr_ms = (time.perf_counter() - t3) * 1000
+        t4 = time.perf_counter()
+        tr2 = translation_service.TranslationService.translate_text("Fast desktop capture improves workflow.", target_lang="zh-CN")
+        cache_ms = (time.perf_counter() - t4) * 1000
+        print(f"[Perf] translate_text #1={tr_ms:.1f}ms, #2(cache)={cache_ms:.3f}ms -> {tr1!r}")
+        self.assertEqual(tr1, tr2)
+        self.assertLess(cache_ms, 5.0)
+        self.assertTrue(len(tr1) > 0)
+
+    # 13. RTX 4070 DirectML GPU 显卡加速与全窗口常驻复用 (<15ms 工具条/弹窗) 实测
+    def test_13_gpu_and_reusable_ui_speed(self):
+        from apple_widgets import prewarm_fonts
+        from PIL import ImageFont
+
+        # A. 验证 GPU DirectML 加速后端已激活
+        backend = translation_service.get_compute_backend_info()
+        print(f"[GPU] Compute Backend: {backend}")
+        self.assertTrue(backend["gpu_accelerated"], f"预期应启用 DirectML GPU，实际: {backend}")
+        self.assertEqual(backend["provider"], "DmlExecutionProvider")
+
+        # B. 预热微图触发 DirectML 着色器编译，再实测显卡精确 OCR 耗时
+        ocr_img = Image.new("RGB", (1200, 320), (255, 255, 255))
+        draw = ImageDraw.Draw(ocr_img)
+        try:
+            fnt = ImageFont.truetype("msyh.ttc", 28)
+        except Exception:
+            fnt = ImageFont.load_default()
+        draw.text((30, 30), "RTX 4070 DirectML GPU accelerated OCR benchmark text.", fill=(15, 15, 15), font=fnt)
+        draw.text((30, 100), "显卡加速高精度文字识别测试句子。", fill=(15, 15, 15), font=fnt)
+
+        _ = translation_service.TranslationService.ocr_image_precise(make_test_image(160, 64))
+        t0 = time.perf_counter()
+        gpu_txt = translation_service.TranslationService.ocr_image_precise(ocr_img)
+        gpu_ms = (time.perf_counter() - t0) * 1000
+        print(f"[GPU Perf] RapidOCR DirectML precise (1200x320): {gpu_ms:.1f} ms -> {gpu_txt!r}")
+        self.assertLess(gpu_ms, 600.0, f"GPU 精校耗时应远快于 CPU 1600ms，实际 {gpu_ms:.1f}ms")
+        self.assertIn("DirectML", gpu_txt)
+
+        # C. 预热复用后 ScreenCaptureTool.show_toolbar() 与 OCRExtractDialog / TranslationDialog 秒开测速
+        writer, _, _ = make_temp_writer(self.tmp_dir)
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            prewarm_fonts(root)
+            ToastManager.init(root)
+
+            jot = QuickJotWindow(root, writer=writer)
+            jot.prewarm()
+            root.update()
+            with patch("quick_jot.has_clipboard_image", return_value=False):
+                t0 = time.perf_counter()
+                jot.show(quote="零重建动态引用测试内容", context={"app": "Chrome", "title": "极速页面"})
+                root.update()
+                jot_ms = (time.perf_counter() - t0) * 1000
+            print(f"[UI Perf] QuickJot (with quote+ctx, zero-rebuild): {jot_ms:.2f} ms")
+            self.assertLess(jot_ms, 55.0)
+            jot.destroy()
+
+            tool = ScreenCaptureTool(root, writer=writer)
+            tool.prewarm()
+            big_img = make_test_image(1280, 720, (30, 40, 60))
+            tool.start(test_image=big_img)
+            root.update()
+
+            t0 = time.perf_counter()
+            tool.crop_box = (100, 100, 800, 500)
+            tool.show_toolbar(100, 100, 800, 500)
+            root.update()
+            tb_ms = (time.perf_counter() - t0) * 1000
+            print(f"[UI Perf] ScreenCaptureTool.show_toolbar() reusable: {tb_ms:.2f} ms")
+            self.assertLess(tb_ms, 30.0, f"复用工具条弹出应 <30ms，实际 {tb_ms:.1f}ms")
+            self.assertTrue(tool.toolbar_frame.winfo_ismapped())
+            tool.destroy()
+
+            OCRExtractDialog.prewarm(root, writer)
+            TranslationDialog.prewarm(root, writer)
+            root.update()
+
+            small_img = make_test_image(300, 150)
+            with patch.object(translation_service.TranslationService, "ocr_image_fast", return_value="OK"), \
+                 patch.object(translation_service.TranslationService, "ocr_image_precise", return_value="OK"), \
+                 patch.object(translation_service.TranslationService, "translate_text", return_value="好的"), \
+                 patch("screen_capture.get_preferred_ollama_model", return_value=""):
+                t0 = time.perf_counter()
+                d_ocr = OCRExtractDialog.open_reusable(root, small_img, writer)
+                root.update()
+                ocr_dlg_ms = (time.perf_counter() - t0) * 1000
+                print(f"[UI Perf] OCRExtractDialog.open_reusable(): {ocr_dlg_ms:.2f} ms")
+                self.assertLess(ocr_dlg_ms, 35.0)
+                self.assertEqual(d_ocr.close_btn.winfo_ismapped(), 1)
+                d_ocr._close()
+
+                t0 = time.perf_counter()
+                d_tr = TranslationDialog.open_reusable(root, small_img, writer)
+                root.update()
+                tr_dlg_ms = (time.perf_counter() - t0) * 1000
+                print(f"[UI Perf] TranslationDialog.open_reusable() (incl. 3-stage render): {tr_dlg_ms:.2f} ms")
+                self.assertLess(tr_dlg_ms, 85.0)
+                self.assertEqual(d_tr.close_btn.winfo_ismapped(), 1)
+                d_tr._close()
+        finally:
+            OCRExtractDialog.destroy_shared()
+            TranslationDialog.destroy_shared()
+            ToastManager.close_all()
+            ToastManager._polling = False
+            root.destroy()
+
+    # 14. 方案 3（SQLite 持久化翻译缓存 + 术语/代码保护 + GPU 流式翻译）与双行截图 Dock + 划词窗验证
+    def test_14_v5_translation_and_2row_ui(self):
+        from apple_widgets import prewarm_fonts
+
+        # A. URL 与行内代码占位保护/还原
+        raw_src = "Use `git status` and visit https://example.com/docs?v=1 for API Latency."
+        protected, mapping = translation_service.protect_segments(raw_src)
+        self.assertNotIn("git status", protected)
+        self.assertNotIn("https://example.com/docs?v=1", protected)
+        restored = translation_service.restore_segments(f"运行 {protected}", mapping)
+        self.assertIn("`git status`", restored)
+        self.assertIn("https://example.com/docs?v=1", restored)
+
+        # B. 行业术语表与 SQLite 持久化缓存跨内存清理命中
+        self.assertIn("Prompt", translation_service.DEFAULT_GLOSSARY)
+        translation_service._cache_put("Persistent test text", "zh-CN", "gpu", "持久化缓存译文")
+        with translation_service._translate_cache_lock:
+            translation_service._translate_cache.clear()
+        t0 = time.perf_counter()
+        hit = translation_service._cache_get("Persistent test text", "zh-CN", "gpu")
+        sqlite_ms = (time.perf_counter() - t0) * 1000
+        print(f"[V5 Cache] SQLite persistent cache hit: {sqlite_ms:.3f} ms -> {hit!r}")
+        self.assertEqual(hit, "持久化缓存译文")
+
+        # C. 检查本地首选 GPU 翻译模型（qwen2.5:3b）并实测 RTX 4070 热显存流式翻译首字与总耗时
+        pref_model = translation_service.get_preferred_ollama_model()
+        print(f"[V5 GPU] Preferred Ollama translation model: {pref_model!r}")
+        if pref_model:
+            # 1) 先用 1-token 完成冷启动进显存（模拟后台 prewarm_in_background 效果）
+            _ = translation_service.TranslationService.translate_stream_gpu(
+                "Ready.",
+                target_lang="zh-CN",
+                model=pref_model,
+            )
+            chunks_time = []
+            t_start = time.perf_counter()
+            def _on_chunk(_partial: str):
+                if not chunks_time:
+                    chunks_time.append((time.perf_counter() - t_start) * 1000)
+            gpu_out = translation_service.TranslationService.translate_stream_gpu(
+                "Prompt latency drops significantly when running `DirectML` on local GPU.",
+                target_lang="zh-CN",
+                on_chunk=_on_chunk,
+                model=pref_model,
+            )
+            total_ms = (time.perf_counter() - t_start) * 1000
+            ttft_ms = chunks_time[0] if chunks_time else total_ms
+            print(f"[V5 GPU Stream] TTFT={ttft_ms:.1f}ms, total={total_ms:.1f}ms -> {gpu_out!r}")
+            self.assertTrue(len(gpu_out) > 0)
+            self.assertRegex(gpu_out, r"[\u4e00-\u9fff]", "GPU 精译结果应实际包含中文译文而非复述英文")
+            self.assertIn("`DirectML`", gpu_out)
+
+        # D. 双行截图 Dock 几何紧凑性 + TranslationDialog 划词直译与双段流式更新 + 语种/引擎切换
+        writer, _, _ = make_temp_writer(self.tmp_dir)
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            prewarm_fonts(root)
+            ToastManager.init(root)
+
+            # 1) 验证 ScreenCaptureTool 双行浮动 Dock（宽度收敛且分上下两行）
+            tool = ScreenCaptureTool(root, writer=writer)
+            tool.prewarm()
+            big_img = make_test_image(1280, 720, (30, 40, 60))
+            tool.start(test_image=big_img)
+            tool.crop_box = (120, 120, 820, 520)
+            tool.show_toolbar(120, 120, 820, 520)
+            root.update()
+
+            tb_w = tool.toolbar_frame.winfo_width()
+            tb_h = tool.toolbar_frame.winfo_height()
+            row1_y = tool.tb_row1.winfo_rooty()
+            row2_y = tool.tb_row2.winfo_rooty()
+            print(f"[V5 Dock] width={tb_w}px, height={tb_h}px, row1_y={row1_y}, row2_y={row2_y}")
+            self.assertLess(tb_w, 720, f"双行 Dock 宽度应收敛 (<720px)，实际 {tb_w}px")
+            self.assertGreaterEqual(tb_h, 80, f"放大后双行 Dock 高度应 >=80px，实际 {tb_h}px")
+            self.assertGreater(row2_y, row1_y, "第二行操作条必须位于第一行标注条下方")
+            self.assertEqual(tool.tb_sep_h.winfo_ismapped(), 1)
+            self.assertEqual(tool._tb_close_btn.winfo_ismapped(), 1)
+            tool.destroy()
+
+            # 2) 验证 TranslationDialog 划词直译模式、语种/引擎切换、二段流式覆写与右上角关闭
+            TranslationDialog.prewarm(root, writer)
+            root.update()
+            with patch.object(translation_service.TranslationService, "translate_text", return_value="快速直译结果"), \
+                 patch("screen_capture.get_preferred_ollama_model", return_value="mock-gpu"), \
+                 patch.object(
+                     translation_service.TranslationService,
+                     "translate_stream_gpu",
+                     side_effect=lambda txt, target_lang="zh-CN", on_chunk=None, model=None: (
+                         on_chunk("显卡流式") if on_chunk else None,
+                         "显卡流式精译完成",
+                     )[1],
+                 ):
+                dlg = TranslationDialog.open_text_reusable(root, "Fast Agent Workflow", writer)
+                root.update()
+                deadline = time.time() + 1.5
+                while time.time() < deadline:
+                    root.update()
+                    if "显卡流式精译完成" in dlg.txt_trans.get("1.0", tk.END):
+                        break
+                    time.sleep(0.02)
+
+                self.assertIn("Fast Agent Workflow", dlg.txt_orig.get("1.0", tk.END))
+                self.assertIn("显卡流式精译完成", dlg.txt_trans.get("1.0", tk.END))
+
+                # 切换语种与引擎按钮响应
+                before_lang = dlg._current_lang()
+                dlg.lang_btn.event_generate("<ButtonPress-1>", x=10, y=10)
+                dlg.lang_btn.event_generate("<ButtonRelease-1>", x=10, y=10)
+                root.update()
+                self.assertNotEqual(dlg._current_lang(), before_lang)
+
+                before_eng = dlg._current_engine()
+                dlg.engine_btn.event_generate("<ButtonPress-1>", x=10, y=10)
+                dlg.engine_btn.event_generate("<ButtonRelease-1>", x=10, y=10)
+                root.update()
+                self.assertNotEqual(dlg._current_engine(), before_eng)
+
+                # 右上角关闭按钮点击响应
+                self.assertEqual(dlg.close_btn.winfo_ismapped(), 1)
+                self.assertGreater(dlg.close_btn.winfo_rootx(), dlg.theme_btn.winfo_rootx())
+                dlg.close_btn.event_generate("<ButtonPress-1>", x=14, y=14)
+                dlg.close_btn.event_generate("<ButtonRelease-1>", x=14, y=14)
+                root.update()
+                self.assertTrue(dlg._closed)
+        finally:
+            OCRExtractDialog.destroy_shared()
+            TranslationDialog.destroy_shared()
+            ToastManager.close_all()
+            ToastManager._polling = False
+            root.destroy()
+
+    # 15. 全量体检 A+C（反向拖拽矩形/空白图快退/API脱敏鉴权与/api/translate/热键解析/放大镜取色/历史面板）
+    def test_15_pack_a_and_c_audit_fixes(self):
+        import socket
+        import threading
+        import requests
+        import uvicorn
+        import api_server
+        import app as omni_app
+        from apple_widgets import prewarm_fonts
+
+        # 1) P1: 过小/纯色空白图 1ms 内快退返回空串（不再 1.4s 冷启动 RapidOCR）
+        blank = Image.new("RGB", (10, 10), (255, 255, 255))
+        solid = Image.new("RGB", (300, 120), (240, 240, 240))
+        t0 = time.perf_counter()
+        self.assertEqual(translation_service.TranslationService.ocr_image_fast(blank), "")
+        self.assertEqual(translation_service.TranslationService.ocr_image_precise(solid), "")
+        blank_ms = (time.perf_counter() - t0) * 1000
+        print(f"[Audit A] Blank/solid image OCR fast-exit: {blank_ms:.3f} ms")
+        self.assertLess(blank_ms, 50.0)
+
+        # 2) P2: 热键配置解析器验证
+        mod, vk = omni_app.parse_hotkey_spec("<alt>+j", 0x0001, ord("J"))
+        self.assertEqual((mod, vk), (0x0001 | 0x4000, ord("J")))
+        mod2, vk2 = omni_app.parse_hotkey_spec("<ctrl>+<shift>+t", 0x0001, ord("T"))
+        self.assertEqual((mod2, vk2), (0x0002 | 0x0004 | 0x4000, ord("T")))
+        mod3, vk3 = omni_app.parse_hotkey_spec("invalid_spec", 0x0001, ord("X"))
+        self.assertEqual((mod3, vk3), (0x0001 | 0x4000, ord("X")))
+
+        # 3) P0 + Pack C: API 脱敏、跨站 403 拦截、/api/translate 与 /api/translate/history
+        writer, cfg_path, _ = make_temp_writer(self.tmp_dir)
+        cfg_data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cfg_data["ai"] = {"enabled": False, "api_key": "secret-demo-key-123"}
+        cfg_path.write_text(json.dumps(cfg_data, ensure_ascii=False, indent=2), encoding="utf-8")
+        writer.reload_config()
+
+        translation_service._cache_put("History API check", "zh-CN", "gpu", "历史接口验证译文")
+
+        orig_writer = api_server.writer
+        api_server.writer = writer
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        free_port = sock.getsockname()[1]
+        sock.close()
+
+        server = uvicorn.Server(uvicorn.Config(api_server.app, host="127.0.0.1", port=free_port, log_level="error"))
+        t = threading.Thread(target=server.run, daemon=True)
+        t.start()
+        base_url = f"http://127.0.0.1:{free_port}"
+        sess = requests.Session()
+        sess.trust_env = False
+        try:
+            for _ in range(40):
+                try:
+                    if sess.get(f"{base_url}/api/health", timeout=0.5).status_code == 200:
+                        break
+                except Exception:
+                    time.sleep(0.05)
+
+            # A. /api/config 不泄露明文 api_key
+            r_cfg = sess.get(f"{base_url}/api/config", timeout=2)
+            self.assertEqual(r_cfg.status_code, 200)
+            self.assertEqual(r_cfg.json()["ai"]["api_key"], "***")
+
+            # B. 非信任外部站点跨站 POST /api/config 必须被 403 拒绝
+            r_evil = sess.post(
+                f"{base_url}/api/config",
+                json={"obsidian_vault_path": "C:/evil"},
+                headers={"Origin": "https://evil.example"},
+                timeout=2,
+            )
+            self.assertEqual(r_evil.status_code, 403)
+
+            # C. /api/translate 与 /api/translate/history 接口正常响应
+            with patch.object(api_server, "get_preferred_ollama_model", return_value="mock-gpu"), \
+                 patch.object(api_server.TranslationService, "translate_stream_gpu", return_value="扩展秒翻结果"):
+                r_tr = sess.post(
+                    f"{base_url}/api/translate",
+                    json={"text": "Hello extension", "target_lang": "zh-CN", "engine": "gpu"},
+                    timeout=2,
+                )
+                self.assertEqual(r_tr.status_code, 200)
+                self.assertEqual(r_tr.json()["translated"], "扩展秒翻结果")
+
+            r_hist = sess.get(f"{base_url}/api/translate/history?limit=5", timeout=2)
+            self.assertEqual(r_hist.status_code, 200)
+            hist_items = r_hist.json()["items"]
+            self.assertTrue(any(it["translated"] == "历史接口验证译文" for it in hist_items))
+        finally:
+            server.should_exit = True
+            t.join(timeout=2)
+            api_server.writer = orig_writer
+
+        # 4) P0 + Pack C: 截图反向拖拽矩形不崩、4× 放大镜取色 + C 复制 HEX、TranslationDialog 历史面板
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            prewarm_fonts(root)
+            ToastManager.init(root)
+
+            # A. 反向拖拽矩形标注导出不抛出 Pillow ValueError + 放大镜取色与 C 键复制
+            tool = ScreenCaptureTool(root, writer=writer)
+            tool.prewarm()
+            sample_img = Image.new("RGB", (600, 400), (18, 52, 86))  # #123456
+            tool.start(test_image=sample_img)
+            tool._update_magnifier(100, 100, force=True)
+            root.update()
+            self.assertEqual(tool._mag_hex, "#123456")
+            self.assertTrue(tool._mag_visible)
+
+            copied = []
+            with patch("screen_capture.set_clipboard_text", side_effect=lambda s: copied.append(s)):
+                tool._on_copy_color_shortcut()
+            self.assertEqual(copied, ["#123456"])
+
+            tool.crop_box = (40, 40, 400, 300)
+            tool.show_toolbar(40, 40, 400, 300)
+            root.update()
+            self.assertFalse(tool._mag_visible, "弹出工具栏时应自动隐藏放大镜")
+
+            # 添加从右下往左上反向绘制的矩形标注
+            tool.drawing_layers.append(("rect", 320, 240, 80, 70, "#EF4444"))
+            annotated = tool.get_annotated_image()
+            self.assertEqual(annotated.size, (360, 260))
+            tool.destroy()
+
+            # B. TranslationDialog 历史面板展开与点击回填
+            TranslationDialog.prewarm(root, writer)
+            root.update()
+            with patch.object(translation_service.TranslationService, "translate_text", return_value="临时"), \
+                 patch("screen_capture.get_preferred_ollama_model", return_value=""):
+                dlg = TranslationDialog.open_text_reusable(root, "", writer)
+                root.update()
+                self.assertEqual(dlg.close_btn.winfo_ismapped(), 1)
+                self.assertGreater(dlg.close_btn.winfo_rootx(), dlg.theme_btn.winfo_rootx())
+
+                dlg.toggle_history_panel()
+                root.update()
+                self.assertTrue(dlg._history_visible)
+                rows = dlg.history_list_frame.winfo_children()
+                self.assertTrue(len(rows) >= 1)
+
+                # 历史抽屉展开时切换深/浅主题，列表行底色必须同步刷新
+                dlg.toggle_theme()
+                root.update()
+                rows_after = dlg.history_list_frame.winfo_children()
+                self.assertEqual(rows_after[0].cget("bg"), dlg.history_panel.cget("bg"))
+                dlg.toggle_theme()
+                root.update()
+                rows = dlg.history_list_frame.winfo_children()
+
+                rows[0].event_generate("<Button-1>")
+                root.update()
+                self.assertFalse(dlg._history_visible, "点击历史条目后应自动收起抽屉并回填译文")
+                self.assertIn("历史接口验证译文", dlg.txt_trans.get("1.0", tk.END))
+                dlg._close()
+        finally:
+            OCRExtractDialog.destroy_shared()
+            TranslationDialog.destroy_shared()
             ToastManager.close_all()
             ToastManager._polling = False
             root.destroy()

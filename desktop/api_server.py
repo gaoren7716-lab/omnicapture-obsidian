@@ -1,8 +1,10 @@
 import io
+import re
+import copy
 import json
 import base64
 from pathlib import Path
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from typing import Optional, List
@@ -10,16 +12,31 @@ from PIL import Image
 
 from obsidian_writer import ObsidianWriter
 from ai_service import AIService
+from translation_service import (
+    TranslationService,
+    list_translation_history,
+    get_preferred_ollama_model,
+)
 
 app = FastAPI(title="OmniCapture Local API Hub", version="1.0.0")
 
-# Enable CORS for browser extensions and external clients
+_TRUSTED_ORIGIN_RE = r"^(chrome-extension://.*|moz-extension://.*|http://(127\.0\.0\.1|localhost)(:\d+)?)$"
+
+
+def _is_trusted_origin(origin: str) -> bool:
+    if not origin:
+        return True
+    return bool(re.match(_TRUSTED_ORIGIN_RE, origin))
+
+
+# 仅放行浏览器扩展及本机回环 Origin，阻断外部恶意网页跨站探测与篡改
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=[],
+    allow_origin_regex=_TRUSTED_ORIGIN_RE,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type"],
 )
 
 writer = ObsidianWriter()
@@ -52,6 +69,13 @@ class QuickJotRequest(BaseModel):
     quote: Optional[str] = ""
     context: Optional[dict] = None
 
+
+class TranslateRequest(BaseModel):
+    text: str
+    target_lang: Optional[str] = "zh-CN"
+    engine: Optional[str] = "gpu"
+
+
 @app.get("/api/health")
 def health():
     writer.reload_config()
@@ -63,20 +87,68 @@ def health():
         "daily_folder": str(writer.daily_folder)
     }
 
+
 @app.get("/api/config")
 def get_config():
     writer.reload_config()
-    return writer.config
+    safe_cfg = copy.deepcopy(writer.config)
+    ai_cfg = safe_cfg.get("ai")
+    if isinstance(ai_cfg, dict) and ai_cfg.get("api_key"):
+        ai_cfg["api_key"] = "***"
+    return safe_cfg
+
 
 @app.post("/api/config")
-def update_config(new_config: dict):
+def update_config(new_config: dict, request: Request):
+    origin = request.headers.get("origin", "")
+    if not _is_trusted_origin(origin):
+        raise HTTPException(status_code=403, detail="禁止跨站修改本地配置")
     try:
+        merged = copy.deepcopy(new_config)
+        ai_in = merged.get("ai")
+        if isinstance(ai_in, dict) and ai_in.get("api_key") == "***":
+            writer.reload_config()
+            ai_in["api_key"] = writer.config.get("ai", {}).get("api_key", "")
         with open(writer.config_path, "w", encoding="utf-8") as f:
-            json.dump(new_config, f, ensure_ascii=False, indent=2)
+            json.dump(merged, f, ensure_ascii=False, indent=2)
         writer.reload_config()
         return {"status": "success", "message": "配置更新成功"}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/translate")
+def translate_endpoint(req: TranslateRequest):
+    clean = (req.text or "").strip()
+    if not clean:
+        raise HTTPException(status_code=400, detail="翻译文本不能为空")
+    target = (req.target_lang or "zh-CN").strip() or "zh-CN"
+    engine = (req.engine or "gpu").strip() or "gpu"
+
+    out = ""
+    used_engine = engine
+    if engine in ("gpu", "dual") and get_preferred_ollama_model():
+        out = TranslationService.translate_stream_gpu(clean, target_lang=target)
+        if not out:
+            used_engine = "auto"
+            out = TranslationService.translate_text(clean, target_lang=target, engine="auto")
+    else:
+        used_engine = "auto" if engine == "dual" else engine
+        out = TranslationService.translate_text(clean, target_lang=target, engine=used_engine)
+
+    return {
+        "status": "success",
+        "original": clean,
+        "translated": out,
+        "target_lang": target,
+        "engine": used_engine,
+    }
+
+
+@app.get("/api/translate/history")
+def translate_history_endpoint(limit: int = 20):
+    items = list_translation_history(limit=max(1, min(100, int(limit))))
+    return {"status": "success", "items": items}
 
 @app.post("/api/clip/text")
 def clip_text(req: ClipTextRequest):

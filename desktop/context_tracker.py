@@ -200,26 +200,53 @@ def get_foreground_context() -> dict:
         "raw": raw_title,
         "hwnd": hwnd,
         "pid": pid.value,
+        "proc": proc_name,
     }
 
 
-def capture_selected_text(exclude_pid: int = None) -> str:
+def _get_window_class_name(hwnd: int) -> str:
+    try:
+        buf = ctypes.create_unicode_buffer(128)
+        if user32.GetClassNameW(hwnd, buf, 128) > 0:
+            return buf.value
+    except Exception:
+        pass
+    return ""
+
+
+def capture_selected_text(exclude_pid: int = None, fg_context: dict = None) -> str:
     """
-    通过剪贴板序列号感知机制，零侵入探测前台选区文本。
-    若前台为自身进程或未划选文本，立即安全返回，并在结束后还原用户原剪贴板文本。
+    通过剪贴板序列号感知机制，极速零侵入探测前台选区文本。
+    若前台为桌面/任务栏/空窗口/自身进程则 0ms 跳过；有选区约 13ms 命中即返，无选区最多等待 ~30ms。
     """
     try:
         import win32clipboard  # noqa: F401
     except ImportError:
         return ""
 
-    if exclude_pid is not None:
+    if fg_context is not None:
+        hwnd = fg_context.get("hwnd", 0)
+        fg_pid_val = fg_context.get("pid", 0)
+        proc = fg_context.get("proc", "")
+        title = fg_context.get("raw", "")
+        if not hwnd or (exclude_pid is not None and fg_pid_val == exclude_pid):
+            return ""
+        if proc == "explorer.exe" and title in ("", "Program Manager"):
+            return ""
+    else:
         hwnd = user32.GetForegroundWindow()
-        if hwnd:
+        if not hwnd:
+            return ""
+        if exclude_pid is not None:
             fg_pid = wintypes.DWORD()
             user32.GetWindowThreadProcessId(hwnd, ctypes.byref(fg_pid))
             if fg_pid.value == exclude_pid:
                 return ""
+
+    # 桌面和任务栏类名直接 0ms 跳过，绝不发送 Ctrl+C
+    cls_name = _get_window_class_name(hwnd)
+    if cls_name in ("Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"):
+        return ""
 
     # 仅在剪贴板当前没有位图时备份纯文本，避免破坏图片或开销过大
     prev_text = None
@@ -238,28 +265,26 @@ def capture_selected_text(exclude_pid: int = None) -> str:
     ctrl_pressed = False
     c_pressed = False
     try:
-        # 1. 确保松开左右 Alt 键，防止热键残余引发 Alt+Ctrl+C
         user32.keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0)
         user32.keybd_event(VK_LMENU, 0, KEYEVENTF_KEYUP, 0)
         user32.keybd_event(VK_RMENU, 0, KEYEVENTF_KEYUP, 0)
-        time.sleep(0.012)
+        time.sleep(0.005)
 
-        # 2. 模拟发送 Ctrl + C
         user32.keybd_event(VK_CONTROL, 0, 0, 0)
         ctrl_pressed = True
         user32.keybd_event(VK_C, 0, 0, 0)
         c_pressed = True
-        time.sleep(0.008)
+        time.sleep(0.003)
     finally:
         if c_pressed:
             user32.keybd_event(VK_C, 0, KEYEVENTF_KEYUP, 0)
         if ctrl_pressed:
             user32.keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0)
 
-    # 3. 增量轮询剪贴板序列号变化（最多 ~84ms，命中立即返回）
+    # 增量轮询剪贴板序列号变化（5ms 步进最多 ~25ms，命中立即返回）
     seq_changed = False
-    for _ in range(7):
-        time.sleep(0.012)
+    for _ in range(5):
+        time.sleep(0.005)
         if user32.GetClipboardSequenceNumber() != seq_before:
             seq_changed = True
             break
@@ -268,7 +293,6 @@ def capture_selected_text(exclude_pid: int = None) -> str:
         return ""
 
     selected = get_clipboard_text()
-    # 还原用户原有的剪贴板纯文本，保证零污染
     if prev_text is not None:
         set_clipboard_text(prev_text)
 

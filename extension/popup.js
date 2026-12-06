@@ -88,6 +88,11 @@ document.addEventListener("DOMContentLoaded", async () => {
         };
       }
     }, async (results) => {
+      if (chrome.runtime.lastError) {
+        showMsg("当前页面受浏览器保护，不支持抓取正文", true);
+        btnClipFull.innerText = "一键剪藏当前网页全文";
+        return;
+      }
       if (results && results[0] && results[0].result) {
         const pageData = results[0].result;
         try {

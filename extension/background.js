@@ -11,10 +11,36 @@ chrome.runtime.onInstalled.addListener(() => {
   });
 
   chrome.contextMenus.create({
+    id: "omni_translate_selection",
+    title: "🌐 本地 GPU 秒翻选中文本",
+    contexts: ["selection"]
+  });
+
+  chrome.contextMenus.create({
     id: "omni_capture_visible_tab",
     title: "📸 截取当前网页可视区存入 Obsidian",
     contexts: ["page", "image"]
   });
+});
+
+// 统一后台代理：避免网页内 content_script 直接跨域访问受限并兼容严格 CORS
+chrome.runtime.onMessage.addListener((req, sender, sendResponse) => {
+  if (req && req.action === "api_proxy") {
+    (async () => {
+      try {
+        const res = await fetch(`${API_BASE}${req.endpoint}`, {
+          method: req.method || "POST",
+          headers: { "Content-Type": "application/json" },
+          body: req.body ? JSON.stringify(req.body) : undefined
+        });
+        const data = await res.json().catch(() => ({}));
+        sendResponse({ ok: res.ok, status: res.status, data });
+      } catch (err) {
+        sendResponse({ ok: false, status: 0, error: String(err) });
+      }
+    })();
+    return true;
+  }
 });
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
@@ -41,6 +67,25 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
       }
     } catch (err) {
       notifyTab(tab.id, "⚠ 无法连接桌面服务，请先启动 run_desktop.bat", true);
+    }
+  } else if (info.menuItemId === "omni_translate_selection") {
+    const text = info.selectionText;
+    if (!text) return;
+    try {
+      const res = await fetch(`${API_BASE}/api/translate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: text, target_lang: "zh-CN", engine: "gpu" })
+      });
+      if (res.ok) {
+        const data = await res.json();
+        const translated = (data && data.translated) ? data.translated : "";
+        notifyTab(tab.id, `🌐 译文：${translated.slice(0, 120)}`, false);
+      } else {
+        notifyTab(tab.id, "⚠ 翻译失败，请确认桌面服务运行正常", true);
+      }
+    } catch (err) {
+      notifyTab(tab.id, "⚠ 无法连接桌面翻译服务 (27123)", true);
     }
   } else if (info.menuItemId === "omni_capture_visible_tab") {
     try {

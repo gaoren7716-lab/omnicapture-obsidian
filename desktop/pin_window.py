@@ -236,7 +236,7 @@ class PinImageWindow:
 
     def extract_ocr(self):
         from screen_capture import OCRExtractDialog
-        OCRExtractDialog(self.root or self.window, self.orig_image, self.writer)
+        OCRExtractDialog.open_reusable(self.root or self.window, self.orig_image, self.writer)
 
     def save_to_obsidian(self):
         if self.writer is None:

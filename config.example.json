@@ -10,7 +10,8 @@
   "server_port": 27123,
   "hotkeys": {
     "quick_jot": "<alt>+j",
-    "screen_capture": "<alt>+x"
+    "screen_capture": "<alt>+x",
+    "quick_translate": "<alt>+t"
   },
   "ai": {
     "enabled": false,

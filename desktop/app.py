@@ -34,11 +34,13 @@ except Exception:
 
 from obsidian_writer import ObsidianWriter
 from quick_jot import QuickJotWindow
-from screen_capture import ScreenCaptureTool
+from screen_capture import ScreenCaptureTool, OCRExtractDialog, TranslationDialog
 from context_tracker import get_foreground_context, capture_selected_text
 from toast_hud import ToastManager
 from pin_window import PinImageWindow
 from settings_dialog import SettingsDialog
+from apple_widgets import prewarm_fonts
+from translation_service import TranslationService
 
 
 def acquire_single_instance_mutex(name: str = "Local\\OmniCapture_Obsidian_Singleton"):
@@ -53,11 +55,47 @@ def acquire_single_instance_mutex(name: str = "Local\\OmniCapture_Obsidian_Singl
     return handle
 
 
+def parse_hotkey_spec(spec: str, default_mod: int, default_vk: int) -> tuple[int, int]:
+    """将 '<alt>+j' / '<ctrl>+<shift>+t' 解析为 Win32 (mod_flags | MOD_NOREPEAT, vk_code)"""
+    MOD_ALT = 0x0001
+    MOD_CONTROL = 0x0002
+    MOD_SHIFT = 0x0004
+    MOD_WIN = 0x0008
+    MOD_NOREPEAT = 0x4000
+    if not spec or not isinstance(spec, str):
+        return (default_mod | MOD_NOREPEAT, default_vk)
+
+    parts = [p.strip().lower() for p in spec.split("+") if p.strip()]
+    mod = 0
+    vk = None
+    for p in parts:
+        clean = p.strip("<>")
+        if clean in ("alt", "lalt", "ralt"):
+            mod |= MOD_ALT
+        elif clean in ("ctrl", "control", "lctrl", "rctrl"):
+            mod |= MOD_CONTROL
+        elif clean in ("shift", "lshift", "rshift"):
+            mod |= MOD_SHIFT
+        elif clean in ("win", "super", "meta"):
+            mod |= MOD_WIN
+        elif len(clean) == 1 and clean.isalnum():
+            vk = ord(clean.upper())
+        elif clean.startswith("f") and clean[1:].isdigit():
+            f_idx = int(clean[1:])
+            if 1 <= f_idx <= 12:
+                vk = 0x70 + (f_idx - 1)
+    if mod == 0 or vk is None:
+        return (default_mod | MOD_NOREPEAT, default_vk)
+    return (mod | MOD_NOREPEAT, vk)
+
+
 class NativeWindowsHotkeys:
-    """Windows 原生系统级快捷键注册器 (基于 RegisterHotKey，支持优雅退出)"""
-    def __init__(self, on_jot, on_capture):
+    """Windows 原生系统级快捷键注册器 (支持从 config.json hotkeys 字段动态读取)"""
+    def __init__(self, on_jot, on_capture, on_translate=None, hotkey_cfg: dict = None):
         self.on_jot = on_jot
         self.on_capture = on_capture
+        self.on_translate = on_translate
+        self.hotkey_cfg = hotkey_cfg or {}
         self.running = False
         self.thread = None
         self.thread_id = None
@@ -79,14 +117,19 @@ class NativeWindowsHotkeys:
         self.thread_id = kernel32.GetCurrentThreadId()
 
         MOD_ALT = 0x0001
-        MOD_NOREPEAT = 0x4000
         WM_HOTKEY = 0x0312
         HOTKEY_ID_JOT = 1
         HOTKEY_ID_CAPTURE = 2
+        HOTKEY_ID_TRANSLATE = 3
 
-        r1 = user32.RegisterHotKey(None, HOTKEY_ID_JOT, MOD_ALT | MOD_NOREPEAT, ord('J'))
-        r2 = user32.RegisterHotKey(None, HOTKEY_ID_CAPTURE, MOD_ALT | MOD_NOREPEAT, ord('X'))
-        print(f"[OmniCapture] Windows 原生全局热键注册结果: Alt+J: {bool(r1)}, Alt+X: {bool(r2)}")
+        jot_mod, jot_vk = parse_hotkey_spec(self.hotkey_cfg.get("quick_jot"), MOD_ALT, ord("J"))
+        cap_mod, cap_vk = parse_hotkey_spec(self.hotkey_cfg.get("screen_capture"), MOD_ALT, ord("X"))
+        tr_mod, tr_vk = parse_hotkey_spec(self.hotkey_cfg.get("quick_translate"), MOD_ALT, ord("T"))
+
+        r1 = user32.RegisterHotKey(None, HOTKEY_ID_JOT, jot_mod, jot_vk)
+        r2 = user32.RegisterHotKey(None, HOTKEY_ID_CAPTURE, cap_mod, cap_vk)
+        r3 = user32.RegisterHotKey(None, HOTKEY_ID_TRANSLATE, tr_mod, tr_vk)
+        print(f"[OmniCapture] Windows 原生全局热键注册结果: jot={bool(r1)}, capture={bool(r2)}, translate={bool(r3)}")
 
         msg = wintypes.MSG()
         while self.running:
@@ -98,11 +141,14 @@ class NativeWindowsHotkeys:
                     self.on_jot()
                 elif msg.wParam == HOTKEY_ID_CAPTURE:
                     self.on_capture()
+                elif msg.wParam == HOTKEY_ID_TRANSLATE and self.on_translate:
+                    self.on_translate()
             user32.TranslateMessage(ctypes.byref(msg))
             user32.DispatchMessageW(ctypes.byref(msg))
 
         user32.UnregisterHotKey(None, HOTKEY_ID_JOT)
         user32.UnregisterHotKey(None, HOTKEY_ID_CAPTURE)
+        user32.UnregisterHotKey(None, HOTKEY_ID_TRANSLATE)
 
 
 class OmniCaptureApp:
@@ -116,6 +162,7 @@ class OmniCaptureApp:
         self.action_queue = queue.Queue()
         self._last_jot_ts = 0.0
         self._last_capture_ts = 0.0
+        self._last_translate_ts = 0.0
         self._api_server = None
         self.hotkey_listener = None
         self.tray = None
@@ -129,8 +176,8 @@ class OmniCaptureApp:
         self.capture_tool = ScreenCaptureTool(self.root, writer=self.writer)
         self.settings_dialog = None
 
-        # 启动主线程心跳轮询队列 (30ms)
-        self.root.after(30, self._process_queue)
+        # 启动主线程极速轮询队列 (10ms)
+        self.root.after(10, self._process_queue)
 
     def _process_queue(self):
         try:
@@ -146,6 +193,9 @@ class OmniCaptureApp:
                         self.jot_window.focus()
                     elif action == "capture":
                         self.capture_tool.start()
+                    elif action == "translate_text":
+                        txt = item[1] if len(item) > 1 else ""
+                        TranslationDialog.open_text_reusable(self.root, txt, self.writer)
                 elif item == "jot":
                     self.jot_window.show()
                 elif item == "jot_focus":
@@ -162,7 +212,7 @@ class OmniCaptureApp:
                     return
         except Exception as e:
             print(f"[Queue Error] {e}")
-        self.root.after(30, self._process_queue)
+        self.root.after(10, self._process_queue)
 
     def start_api_server(self):
         cfg = self.writer.config
@@ -192,7 +242,7 @@ class OmniCaptureApp:
             if ctx.get("pid") == my_pid and self.jot_window.is_visible():
                 self.action_queue.put("jot_focus")
                 return
-            quote = capture_selected_text(exclude_pid=my_pid)
+            quote = capture_selected_text(exclude_pid=my_pid, fg_context=ctx)
             self.action_queue.put(("jot", quote, ctx))
 
         threading.Thread(target=_collect_and_dispatch, daemon=True).start()
@@ -203,6 +253,19 @@ class OmniCaptureApp:
             return
         self._last_capture_ts = now
         self.action_queue.put("capture")
+
+    def trigger_quick_translate(self):
+        now = time.monotonic()
+        if now - self._last_translate_ts < 0.25:
+            return
+        self._last_translate_ts = now
+
+        def _collect():
+            ctx = get_foreground_context()
+            text = capture_selected_text(exclude_pid=os.getpid(), fg_context=ctx)
+            self.action_queue.put(("translate_text", text))
+
+        threading.Thread(target=_collect, daemon=True).start()
 
     def trigger_settings(self):
         self.action_queue.put("settings")
@@ -232,9 +295,12 @@ class OmniCaptureApp:
             print(f"[Open Config Error] {e}")
 
     def start_global_hotkeys(self):
+        self.writer.reload_config()
         self.hotkey_listener = NativeWindowsHotkeys(
             on_jot=self.trigger_quick_jot,
             on_capture=self.trigger_screen_capture,
+            on_translate=self.trigger_quick_translate,
+            hotkey_cfg=self.writer.config.get("hotkeys", {}),
         )
         self.hotkey_listener.start()
 
@@ -247,6 +313,7 @@ class OmniCaptureApp:
         menu = pystray.Menu(
             item("💡 闪念速记 (Alt+J)", lambda: self.trigger_quick_jot()),
             item("📸 截图标注 (Alt+X)", lambda: self.trigger_screen_capture()),
+            item("🌐 划词秒翻 (Alt+T)", lambda: self.trigger_quick_translate()),
             item("📌 关闭所有屏幕贴图", lambda: self.trigger_close_pins()),
             pystray.Menu.SEPARATOR,
             item("📅 打开今日 Obsidian 日记", lambda: self.open_obsidian_daily()),
@@ -279,10 +346,10 @@ class OmniCaptureApp:
                 self.tray.stop()
             except Exception:
                 pass
-        if self.jot_window.is_visible():
-            self.jot_window.hide(save_draft=False)
-        if self.capture_tool.window:
-            self.capture_tool.close()
+        self.jot_window.destroy()
+        self.capture_tool.destroy()
+        OCRExtractDialog.destroy_shared()
+        TranslationDialog.destroy_shared()
         if self.settings_dialog and self.settings_dialog.is_visible():
             self.settings_dialog.close()
         PinImageWindow.close_all()
@@ -299,10 +366,23 @@ class OmniCaptureApp:
         except Exception:
             pass
 
+    def _prewarm_secondary_windows(self):
+        try:
+            self.capture_tool.prewarm()
+            OCRExtractDialog.prewarm(self.root, self.writer)
+            TranslationDialog.prewarm(self.root, self.writer)
+        except Exception as e:
+            print(f"[Prewarm Warning] {e}")
+
     def run(self):
+        prewarm_fonts(self.root)
+        self.jot_window.prewarm()
         self.start_api_server()
         self.start_global_hotkeys()
         self.create_tray_icon()
+        # 150ms 后分片预热截图工具条与 OCR/翻译弹窗，1s 后后台编译 DirectML 显卡着色器
+        self.root.after(150, self._prewarm_secondary_windows)
+        self.root.after(1000, TranslationService.prewarm_background)
         print("\n========================================================")
         print("  OmniCapture for Obsidian 已常驻后台运行！")
         print("  - 快捷键 闪念速记: Alt + J (Windows 原生内核级无冲突)")

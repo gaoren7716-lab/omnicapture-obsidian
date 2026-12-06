@@ -16,6 +16,10 @@ class QuickJotWindow:
         self.on_close_callback = on_close_callback
         self.root = root
         self.window = None
+        self._built = False
+        self._visible = False
+        self._applied_theme_name = None
+
         self.selected_tags = set()
         self.pasted_images = []
         self.theme = ThemeManager.load_theme()
@@ -27,8 +31,8 @@ class QuickJotWindow:
         self._poll_after_id = None
         self._focus_after_id = None
 
-        # 2.0 新增模式状态与防丢草稿箱
-        self.save_target = "daily"  # "daily" (今日日记) | "card" (收件箱独立卡片)
+        # 2.0 模式状态与防丢草稿箱
+        self.save_target = "daily"
         self.use_ai = False
         self.history_visible = False
         self._draft = None
@@ -46,7 +50,6 @@ class QuickJotWindow:
 
     @property
     def pasted_image(self):
-        """兼容旧调用与测试：返回首张附带截图或 None"""
         return self.pasted_images[0] if self.pasted_images else None
 
     @pasted_image.setter
@@ -58,7 +61,7 @@ class QuickJotWindow:
 
     def is_visible(self) -> bool:
         try:
-            return bool(self.window and self.window.winfo_exists())
+            return bool(self._visible and self.window and self.window.winfo_exists())
         except Exception:
             return False
 
@@ -72,11 +75,43 @@ class QuickJotWindow:
             except Exception:
                 pass
 
+    def prewarm(self):
+        """在启动期静默预创建隐藏胶囊窗体，消除首次呼出建窗卡顿"""
+        if not self._ensure_window_built():
+            return
+        try:
+            self.window.withdraw()
+            self._visible = False
+        except Exception:
+            pass
+
+    def _ensure_window_built(self) -> bool:
+        try:
+            if self._built and self.window and self.window.winfo_exists():
+                return True
+        except Exception:
+            pass
+
+        self.theme = ThemeManager.load_theme()
+        self.window = tk.Toplevel(self.root) if self.root else tk.Tk()
+        self.window.title("OmniCapture 闪念速记")
+        self.window.attributes("-topmost", True)
+        self.window.overrideredirect(True)
+
+        self._build_static_ui()
+        self.apply_theme()
+
+        self.window.bind("<Control-Return>", lambda e: self.submit())
+        self.window.bind("<Escape>", lambda e: self.hide())
+        self.text_input.bind("<Control-v>", self._on_manual_paste)
+        self.text_input.bind("<Control-V>", self._on_manual_paste)
+
+        self._built = True
+        return True
+
     def show(self, quote: str = "", context: dict = None):
-        """呼出闪记 2.0 胶囊（支持草稿恢复、多图感知、划词直录、来源追踪）"""
-        if self.window and self.window.winfo_exists():
-            self.window.destroy()
-            self.window = None
+        """极速呼出闪记 2.0 胶囊（常驻窗口复用 + 瞬间 deiconify，<15ms 显屏）"""
+        self._ensure_window_built()
 
         self.selected_tags.clear()
         self.pasted_images = []
@@ -106,47 +141,70 @@ class QuickJotWindow:
         self.quote = (quote or "").strip()
         self.context = context or {}
 
-        # <0.1ms 先检查剪贴板位图格式标志
         if has_clipboard_image():
             clip_img = check_clipboard_image()
-            if clip_img:
-                # 避免重复添加草稿中同一尺寸完全一致的首图
-                if not self.pasted_images:
-                    self.pasted_images.append(clip_img)
+            if clip_img and not self.pasted_images:
+                self.pasted_images.append(clip_img)
 
         self.has_clipboard_img = bool(self.pasted_images)
 
-        self.theme = ThemeManager.load_theme()
-        self.window = tk.Toplevel(self.root) if self.root else tk.Tk()
-        self.window.title("OmniCapture 闪念速记")
-        self.window.attributes("-topmost", True)
-        self.window.overrideredirect(True)
+        # 加载当前主题，仅当主题变化时全量重绘固定组件
+        new_theme = ThemeManager.load_theme()
+        theme_changed = (self._applied_theme_name != new_theme["name"])
+        self.theme = new_theme
 
-        self._build_ui()
+        # 刷新标题、动态来源条、引文卡片、历史抽屉、文本框与按钮态
+        title_text = "闪念胶囊 · 划词直录" if self.quote else "闪念胶囊"
+        self.title_lbl.configure(text=title_text)
+
+        self._rebuild_dynamic_sections()
+        self.text_input.configure(height=4 if self.quote else 5)
+        self.text_input.delete("1.0", tk.END)
         if draft_text:
             self.text_input.insert("1.0", draft_text)
-        self.apply_theme()
+
+        self.save_btn.set_text("存入 Obsidian ↵")
+        self.save_btn.set_enabled(True)
+
+        if theme_changed:
+            self.apply_theme()
+        else:
+            self._refresh_dynamic_theme()
+            self._refresh_tag_buttons()
+            self._refresh_mode_buttons()
 
         if restored_draft:
             self.status_lbl.configure(
                 text="💾 已恢复上次未提交草稿（点击「清空」可舍弃）",
                 fg=self.theme["accent_blue"],
             )
+        else:
+            self.status_lbl.configure(
+                text="支持内联 #标签、/todo 指令、Ctrl+V 连贴多图 · Esc 自动存草稿",
+                fg=self.theme["text_muted"],
+            )
 
+        self._visible = True
         self._relayout_window(center_initial=True)
-
-        # 键盘快捷键
-        self.window.bind("<Control-Return>", lambda e: self.submit())
-        self.window.bind("<Escape>", lambda e: self.hide())
-        self.text_input.bind("<Control-v>", self._on_manual_paste)
-        self.text_input.bind("<Control-V>", self._on_manual_paste)
-
+        self.window.deiconify()
         self.window.lift()
         self.text_input.focus_set()
-        self._focus_after_id = self.window.after(50, self._safe_focus_input)
-        self._poll_after_id = self.window.after(20, self._poll_ui_queue)
+
+        if self._focus_after_id:
+            try:
+                self.window.after_cancel(self._focus_after_id)
+            except Exception:
+                pass
+        if self._poll_after_id:
+            try:
+                self.window.after_cancel(self._poll_after_id)
+            except Exception:
+                pass
+        self._focus_after_id = self.window.after(30, self._safe_focus_input)
+        self._poll_after_id = self.window.after(15, self._poll_ui_queue)
 
     def _safe_focus_input(self):
+        self._focus_after_id = None
         try:
             if self.is_visible():
                 self.window.focus_force()
@@ -154,7 +212,7 @@ class QuickJotWindow:
         except Exception:
             pass
 
-    def _build_ui(self):
+    def _build_static_ui(self):
         th = self.theme
         self.outer_frame = tk.Frame(self.window, padx=1, pady=1)
         self.outer_frame.pack(fill="both", expand=True)
@@ -183,26 +241,28 @@ class QuickJotWindow:
             self.top_bar,
             text=th["theme_toggle_icon"],
             command=self.toggle_theme,
-            width=96,
+            width=74,
             height=26,
             bg_color=th["bg_root"],
             pill_color=th["btn_neutral_bg"],
             hover_color=th["btn_neutral_hover"],
             text_color=th["btn_neutral_fg"],
+            outline_color=th["btn_neutral_border"],
             font=("Microsoft YaHei UI", 8),
         )
         self.theme_btn.pack(side="right", padx=(6, 0))
 
         self.history_btn = ApplePillButton(
             self.top_bar,
-            text="🕒 今日",
+            text="今日",
             command=self.toggle_history_drawer,
-            width=66,
+            width=54,
             height=26,
             bg_color=th["bg_root"],
             pill_color=th["btn_neutral_bg"],
             hover_color=th["btn_neutral_hover"],
             text_color=th["btn_neutral_fg"],
+            outline_color=th["btn_neutral_border"],
             font=("Microsoft YaHei UI", 8),
         )
         self.history_btn.pack(side="right", padx=(4, 0))
@@ -211,97 +271,79 @@ class QuickJotWindow:
             self.top_bar,
             text="清空",
             command=self._clear_input,
-            width=52,
+            width=50,
             height=26,
             bg_color=th["bg_root"],
             pill_color=th["btn_neutral_bg"],
             hover_color=th["btn_neutral_hover"],
             text_color=th["btn_neutral_fg"],
+            outline_color=th["btn_neutral_border"],
             font=("Microsoft YaHei UI", 8),
         )
         self.clear_btn.pack(side="right", padx=(4, 0))
 
-        title_text = "灵感闪记 · 划词直录" if self.quote else "灵感闪记 · 随手胶囊 2.0"
         self.title_lbl = tk.Label(
             self.top_bar,
-            text=f"⚡ {title_text}",
+            text="闪念胶囊",
             font=("Microsoft YaHei UI", 10, "bold"),
         )
         self.title_lbl.pack(side="left")
 
         make_window_draggable(self.window, self.top_bar, self.title_lbl)
 
-        # 2. 独立元信息条（来源与多图附着胶囊，不挤占顶栏关闭按钮）
-        app_name = self.context.get("app", "")
-        doc_title = self.context.get("title", "")
-        has_source = bool(app_name or doc_title)
+        # 2. 预创建独立元信息条（来源与多图附着胶囊，零销毁复用）
+        self.meta_bar = tk.Frame(self.main_frame, bg=th["bg_root"])
+        self.src_pill = tk.Label(
+            self.meta_bar,
+            text="",
+            font=("Microsoft YaHei UI", 8),
+            padx=8,
+            pady=2,
+        )
+        self.clip_pill = ApplePillButton(
+            self.meta_bar,
+            text="📎 不附带截图",
+            command=self._toggle_clip_img,
+            width=164,
+            height=24,
+            bg_color=th["bg_root"],
+            pill_color=th["accent_blue"],
+            hover_color=th["accent_blue_hover"],
+            text_color="#FFFFFF",
+            font=("Microsoft YaHei UI", 8, "bold"),
+        )
 
-        self.meta_bar = None
-        self.src_pill = None
-        if has_source or self.has_clipboard_img:
-            self._ensure_meta_bar()
-            if has_source:
-                short_title = doc_title[:36] + ("..." if len(doc_title) > 36 else "")
-                src_display = f"来源: {app_name} · {short_title}" if short_title else f"来源: {app_name}"
-                self.src_pill = tk.Label(
-                    self.meta_bar,
-                    text=src_display,
-                    font=("Microsoft YaHei UI", 8),
-                    padx=8,
-                    pady=2,
-                )
-                self.src_pill.pack(side="left")
-
-            if self.has_clipboard_img:
-                self._ensure_clip_pill()
-
-        # 3. 划词摘录引用条 + 可移除按钮
-        self.quote_frame = None
-        self.quote_inner = None
-        self.quote_bar = None
-        self.quote_lbl = None
-        self.quote_remove_btn = None
-        if self.quote:
-            self.quote_frame = tk.Frame(self.main_frame, padx=1, pady=1)
-            self.quote_frame.pack(fill="x", pady=(0, 8))
-
-            self.quote_inner = tk.Frame(self.quote_frame, padx=10, pady=6)
-            self.quote_inner.pack(fill="x")
-
-            self.quote_bar = tk.Frame(self.quote_inner, width=3)
-            self.quote_bar.pack(side="left", fill="y", padx=(0, 8))
-
-            quote_text_disp = " ".join(self.quote.split())
-            if len(quote_text_disp) > 140:
-                quote_text_disp = quote_text_disp[:140] + "..."
-
-            self.quote_lbl = tk.Label(
-                self.quote_inner,
-                text=f"“{quote_text_disp}”",
-                font=("Microsoft YaHei UI", 9),
-                wraplength=560,
-                justify="left",
-                anchor="w",
-            )
-            self.quote_lbl.pack(side="left", fill="x", expand=True)
-
-            self.quote_remove_btn = tk.Label(
-                self.quote_inner,
-                text="✕ 移除",
-                font=("Microsoft YaHei UI", 8),
-                padx=6,
-                pady=2,
-                cursor="hand2",
-            )
-            self.quote_remove_btn._is_interactive = True
-            self.quote_remove_btn.pack(side="right", anchor="n", padx=(6, 0))
-            self.quote_remove_btn.bind("<Button-1>", lambda e: self._remove_quote())
+        # 3. 预创建划词摘录引用条 + 可移除按钮（按需 pack/pack_forget）
+        self.quote_frame = tk.Frame(self.main_frame, padx=1, pady=1)
+        self.quote_inner = tk.Frame(self.quote_frame, padx=10, pady=6)
+        self.quote_inner.pack(fill="x")
+        self.quote_bar = tk.Frame(self.quote_inner, width=3)
+        self.quote_bar.pack(side="left", fill="y", padx=(0, 8))
+        self.quote_lbl = tk.Label(
+            self.quote_inner,
+            text="",
+            font=("Microsoft YaHei UI", 9),
+            wraplength=560,
+            justify="left",
+            anchor="w",
+        )
+        self.quote_lbl.pack(side="left", fill="x", expand=True)
+        self.quote_remove_btn = tk.Label(
+            self.quote_inner,
+            text="✕ 移除",
+            font=("Microsoft YaHei UI", 8),
+            padx=6,
+            pady=2,
+            cursor="hand2",
+        )
+        self.quote_remove_btn._is_interactive = True
+        self.quote_remove_btn.pack(side="right", anchor="n", padx=(6, 0))
+        self.quote_remove_btn.bind("<Button-1>", lambda e: self._remove_quote())
 
         # 4. 核心思考输入框
         self.input_card = tk.Frame(self.main_frame, padx=1, pady=1)
         self.input_card.pack(fill="both", expand=True, pady=(0, 8))
 
-        input_h = 4 if self.quote else 5
         self.text_input = tk.Text(
             self.input_card,
             font=("Microsoft YaHei UI", 11),
@@ -309,11 +351,11 @@ class QuickJotWindow:
             wrap="word",
             padx=12,
             pady=8,
-            height=input_h,
+            height=5,
         )
         self.text_input.pack(fill="both", expand=True)
 
-        # 5. 快捷标签栏（第一行）
+        # 5. 快捷标签栏
         self.tags_bar = tk.Frame(self.main_frame)
         self.tags_bar.pack(fill="x", pady=(0, 6))
 
@@ -341,13 +383,13 @@ class QuickJotWindow:
             btn.pack(side="left", padx=2)
             self.tag_buttons[tag] = btn
 
-        # 6. 控制开关与提交栏（第二行）
+        # 6. 控制开关与提交栏
         self.bottom_bar = tk.Frame(self.main_frame)
         self.bottom_bar.pack(fill="x")
 
         self.target_btn = ApplePillButton(
             self.bottom_bar,
-            text="📅 日记模式" if self.save_target == "daily" else "📥 独立卡片",
+            text="📅 日记模式",
             command=self.toggle_save_target,
             width=96,
             height=28,
@@ -366,9 +408,9 @@ class QuickJotWindow:
             width=82,
             height=28,
             bg_color=th["bg_root"],
-            pill_color=th["tag_active_bg"] if self.use_ai else th["btn_neutral_bg"],
-            hover_color=th["tag_active_hover"] if self.use_ai else th["btn_neutral_hover"],
-            text_color="#FFFFFF" if self.use_ai else th["btn_neutral_fg"],
+            pill_color=th["btn_neutral_bg"],
+            hover_color=th["btn_neutral_hover"],
+            text_color=th["btn_neutral_fg"],
             font=("Microsoft YaHei UI", 8, "bold"),
         )
         self.ai_btn.pack(side="left", padx=(0, 6))
@@ -387,7 +429,7 @@ class QuickJotWindow:
         )
         self.save_btn.pack(side="right")
 
-        # 7. 底部极简提示/状态反馈行
+        # 7. 底部状态提示行
         self.status_bar = tk.Frame(self.main_frame)
         self.status_bar.pack(fill="x", pady=(6, 0))
         self.status_lbl = tk.Label(
@@ -398,13 +440,52 @@ class QuickJotWindow:
         )
         self.status_lbl.pack(side="left")
 
-        # 8. 可折叠今日历史回看抽屉（默认隐藏）
-        self.history_frame = None
+    def _destroy_dynamic_sections(self):
+        # 仅隐藏动态区与清理历史抽屉，不销毁预创建的 meta_bar 和 quote_frame
+        for w in (self.src_pill, self.clip_pill, self.meta_bar, self.quote_frame):
+            if w is not None:
+                try:
+                    if w.winfo_exists() and w.winfo_ismapped():
+                        w.pack_forget()
+                except Exception:
+                    pass
+        if self.history_frame is not None:
+            try:
+                if self.history_frame.winfo_exists():
+                    self.history_frame.destroy()
+            except Exception:
+                pass
+            self.history_frame = None
+
+    def _rebuild_dynamic_sections(self):
+        self._destroy_dynamic_sections()
+
+        app_name = self.context.get("app", "")
+        doc_title = self.context.get("title", "")
+        has_source = bool(app_name or doc_title)
+
+        if has_source or self.has_clipboard_img:
+            self._ensure_meta_bar()
+            if has_source:
+                short_title = doc_title[:36] + ("..." if len(doc_title) > 36 else "")
+                src_display = f"来源: {app_name} · {short_title}" if short_title else f"来源: {app_name}"
+                self.src_pill.configure(text=src_display)
+                self.src_pill.pack(side="left")
+
+            if self.has_clipboard_img:
+                self._ensure_clip_pill()
+
+        if self.quote:
+            quote_text_disp = " ".join(self.quote.split())
+            if len(quote_text_disp) > 140:
+                quote_text_disp = quote_text_disp[:140] + "..."
+            self.quote_lbl.configure(text=f"“{quote_text_disp}”")
+            self.quote_frame.pack(fill="x", before=self.input_card, pady=(0, 8))
 
     def _ensure_meta_bar(self):
-        if self.meta_bar is None or not self.meta_bar.winfo_exists():
-            self.meta_bar = tk.Frame(self.main_frame, bg=self.theme["bg_root"])
-            self.meta_bar.pack(fill="x", after=self.top_bar, pady=(0, 6))
+        if self.meta_bar is not None and self.meta_bar.winfo_exists():
+            if not self.meta_bar.winfo_ismapped():
+                self.meta_bar.pack(fill="x", after=self.top_bar, pady=(0, 6))
 
     def _clip_pill_text(self) -> str:
         count = len(self.pasted_images)
@@ -415,21 +496,9 @@ class QuickJotWindow:
     def _ensure_clip_pill(self):
         th = self.theme
         self._ensure_meta_bar()
-        if self.clip_pill is None or not self.clip_pill.winfo_exists():
-            self.clip_pill = ApplePillButton(
-                self.meta_bar,
-                text=self._clip_pill_text(),
-                command=self._toggle_clip_img,
-                width=164,
-                height=24,
-                bg_color=th["bg_root"],
-                pill_color=th["accent_blue"],
-                hover_color=th["accent_blue_hover"],
-                text_color="#FFFFFF",
-                font=("Microsoft YaHei UI", 8, "bold"),
-            )
-            self.clip_pill.pack(side="right")
-        else:
+        if self.clip_pill is not None and self.clip_pill.winfo_exists():
+            if not self.clip_pill.winfo_ismapped():
+                self.clip_pill.pack(side="right")
             self.clip_pill.update_colors(
                 th["bg_root"],
                 th["accent_blue"] if self.pasted_images else th["btn_neutral_bg"],
@@ -439,7 +508,7 @@ class QuickJotWindow:
             )
 
     def _relayout_window(self, center_initial: bool = False):
-        if not self.is_visible():
+        if not (self.window and self.window.winfo_exists()):
             return
         self.window.update_idletasks()
         screen_w = self.window.winfo_screenwidth()
@@ -458,14 +527,16 @@ class QuickJotWindow:
             x = max(-w + 80, min(screen_w - 80, self.window.winfo_x()))
             y = max(0, min(screen_h - 48, self.window.winfo_y()))
 
+        prev_size = getattr(self, "_last_window_size", None)
         self.window.geometry(f"{w}x{h}+{x}+{y}")
-        apply_apple_window_corners(self.window, radius=20)
+        if prev_size != (w, h):
+            self._last_window_size = (w, h)
+            apply_apple_window_corners(self.window, radius=20)
 
     def _remove_quote(self):
         self.quote = ""
-        if self.quote_frame and self.quote_frame.winfo_exists():
-            self.quote_frame.destroy()
-            self.quote_frame = None
+        if self.quote_frame and self.quote_frame.winfo_exists() and self.quote_frame.winfo_ismapped():
+            self.quote_frame.pack_forget()
         self.title_lbl.configure(text="⚡ 灵感闪记 · 随手胶囊 2.0")
         self.text_input.configure(height=5)
         self._relayout_window(center_initial=False)
@@ -606,8 +677,33 @@ class QuickJotWindow:
         except Exception:
             pass
 
+    def _refresh_dynamic_theme(self):
+        th = self.theme
+        if self.meta_bar and self.meta_bar.winfo_exists():
+            self.meta_bar.configure(bg=th["bg_root"])
+        if self.src_pill and self.src_pill.winfo_exists():
+            self.src_pill.configure(bg=th["btn_neutral_bg"], fg=th["accent_blue"])
+        if self.clip_pill and self.clip_pill.winfo_exists():
+            if self.pasted_images:
+                self.clip_pill.update_colors(
+                    th["bg_root"], th["accent_blue"], th["accent_blue_hover"], "#FFFFFF", text=self._clip_pill_text()
+                )
+            else:
+                self.clip_pill.update_colors(
+                    th["bg_root"], th["btn_neutral_bg"], th["btn_neutral_hover"], th["text_muted"], text=self._clip_pill_text()
+                )
+
+        if self.quote_frame and self.quote_frame.winfo_exists():
+            self.quote_frame.configure(bg=th["input_border"])
+            self.quote_inner.configure(bg=th["bg_card"])
+            self.quote_bar.configure(bg=th["accent_blue"])
+            self.quote_lbl.configure(bg=th["bg_card"], fg=th["text_secondary"])
+            if self.quote_remove_btn and self.quote_remove_btn.winfo_exists():
+                self.quote_remove_btn.configure(bg=th["btn_neutral_bg"], fg=th["text_secondary"])
+
     def apply_theme(self):
         th = self.theme
+        self._applied_theme_name = th["name"]
         self.window.configure(bg=th["bg_root"])
         self.outer_frame.configure(bg=th["bg_outer_border"])
         self.main_frame.configure(bg=th["bg_root"])
@@ -626,6 +722,7 @@ class QuickJotWindow:
             pill_color=th["btn_neutral_bg"],
             hover_color=th["btn_neutral_hover"],
             text_color=th["btn_neutral_fg"],
+            outline_color=th["btn_neutral_border"],
             text=th["theme_toggle_icon"],
         )
         self.history_btn.update_colors(
@@ -633,36 +730,18 @@ class QuickJotWindow:
             pill_color=th["btn_neutral_bg"],
             hover_color=th["btn_neutral_hover"],
             text_color=th["btn_neutral_fg"],
+            outline_color=th["btn_neutral_border"],
         )
         self.clear_btn.update_colors(
             parent_bg=th["bg_root"],
             pill_color=th["btn_neutral_bg"],
             hover_color=th["btn_neutral_hover"],
             text_color=th["btn_neutral_fg"],
+            outline_color=th["btn_neutral_border"],
         )
         self.title_lbl.configure(fg=th["text_primary"], bg=th["bg_root"])
 
-        if self.meta_bar and self.meta_bar.winfo_exists():
-            self.meta_bar.configure(bg=th["bg_root"])
-        if self.src_pill and self.src_pill.winfo_exists():
-            self.src_pill.configure(bg=th["btn_neutral_bg"], fg=th["accent_blue"])
-        if self.clip_pill and self.clip_pill.winfo_exists():
-            if self.pasted_images:
-                self.clip_pill.update_colors(
-                    th["bg_root"], th["accent_blue"], th["accent_blue_hover"], "#FFFFFF", text=self._clip_pill_text()
-                )
-            else:
-                self.clip_pill.update_colors(
-                    th["bg_root"], th["btn_neutral_bg"], th["btn_neutral_hover"], th["text_muted"], text=self._clip_pill_text()
-                )
-
-        if self.quote and self.quote_frame and self.quote_frame.winfo_exists():
-            self.quote_frame.configure(bg=th["input_border"])
-            self.quote_inner.configure(bg=th["bg_card"])
-            self.quote_bar.configure(bg=th["accent_blue"])
-            self.quote_lbl.configure(bg=th["bg_card"], fg=th["text_secondary"])
-            if self.quote_remove_btn and self.quote_remove_btn.winfo_exists():
-                self.quote_remove_btn.configure(bg=th["btn_neutral_bg"], fg=th["text_secondary"])
+        self._refresh_dynamic_theme()
 
         self.input_card.configure(bg=th["input_border"])
         self.text_input.configure(
@@ -787,7 +866,7 @@ class QuickJotWindow:
         def worker():
             try:
                 images = []
-                for idx, img in enumerate(imgs_snapshot):
+                for img in imgs_snapshot:
                     img_res = self.writer.save_image_attachment(img, prefix="jot")
                     if "wikilink_target" in img_res:
                         images.append(img_res["wikilink_target"])
@@ -827,7 +906,6 @@ class QuickJotWindow:
         threading.Thread(target=worker, daemon=True).start()
 
     def _dispatch_ui(self, callback):
-        """线程安全：只投递给队列，绝不在子线程直接操作 Tkinter"""
         self._ui_queue.put(callback)
 
     def _poll_ui_queue(self):
@@ -842,7 +920,7 @@ class QuickJotWindow:
             print(f"[QuickJot UI Queue Error] {e}")
         if self.is_visible():
             try:
-                self._poll_after_id = self.window.after(20, self._poll_ui_queue)
+                self._poll_after_id = self.window.after(15, self._poll_ui_queue)
             except Exception:
                 pass
 
@@ -882,6 +960,7 @@ class QuickJotWindow:
                 self._draft = None
 
         self._is_submitting = False
+        self._visible = False
         if self.window and self.window.winfo_exists():
             for aid in (self._poll_after_id, self._focus_after_id):
                 if aid:
@@ -889,8 +968,10 @@ class QuickJotWindow:
                         self.window.after_cancel(aid)
                     except Exception:
                         pass
-            self.window.destroy()
-            self.window = None
+            try:
+                self.window.withdraw()
+            except Exception:
+                pass
         self._poll_after_id = None
         self._focus_after_id = None
         self.selected_tags.clear()
@@ -899,13 +980,26 @@ class QuickJotWindow:
         self.quote = ""
         self.context = {}
         self.history_visible = False
-        self.meta_bar = None
-        self.src_pill = None
-        self.clip_pill = None
-        self.quote_frame = None
-        self.history_frame = None
+        self._destroy_dynamic_sections()
         if self.on_close_callback:
             self.on_close_callback()
+
+    def destroy(self):
+        """程序退出时彻底销毁底层窗口资源"""
+        self._visible = False
+        self._built = False
+        if self.window and self.window.winfo_exists():
+            for aid in (self._poll_after_id, self._focus_after_id):
+                if aid:
+                    try:
+                        self.window.after_cancel(aid)
+                    except Exception:
+                        pass
+            try:
+                self.window.destroy()
+            except Exception:
+                pass
+        self.window = None
 
 
 if __name__ == "__main__":

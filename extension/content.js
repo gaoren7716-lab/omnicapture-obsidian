@@ -42,16 +42,36 @@ function removeBubble() {
   }
 }
 
+function callLocalApi(endpoint, body) {
+  return new Promise((resolve) => {
+    try {
+      chrome.runtime.sendMessage(
+        { action: "api_proxy", endpoint: endpoint, method: "POST", body: body },
+        (resp) => {
+          if (chrome.runtime.lastError || !resp) {
+            resolve({ ok: false, error: chrome.runtime.lastError?.message || "no response" });
+          } else {
+            resolve(resp);
+          }
+        }
+      );
+    } catch (err) {
+      resolve({ ok: false, error: String(err) });
+    }
+  });
+}
+
 function showBubble(x, y) {
   removeBubble();
 
   const bubble = document.createElement("div");
   bubble.className = "omni-capture-bubble";
   bubble.style.left = `${Math.max(10, x)}px`;
-  bubble.style.top = `${y}px`;
+  bubble.style.top = `${Math.max(10, y)}px`;
 
   bubble.innerHTML = `
     <button class="omni-btn omni-btn-primary" id="omni-btn-quick-save">⚡ 存入Obsidian</button>
+    <button class="omni-btn" id="omni-btn-translate">🌐 秒翻</button>
     <button class="omni-btn" id="omni-btn-annotate">💬 批注</button>
     <button class="omni-btn" id="omni-btn-ai">🤖 AI提炼</button>
     <button class="omni-btn" id="omni-btn-mark">🟡 高亮</button>
@@ -60,9 +80,20 @@ function showBubble(x, y) {
   document.body.appendChild(bubble);
   currentBubble = bubble;
 
+  // 视口边界夹紧，防止页面最右侧或最底部溢出遮挡
+  const bRect = bubble.getBoundingClientRect();
+  const maxLeft = window.scrollX + window.innerWidth - bRect.width - 12;
+  const maxTop = window.scrollY + window.innerHeight - bRect.height - 12;
+  bubble.style.left = `${Math.max(window.scrollX + 10, Math.min(x, maxLeft))}px`;
+  bubble.style.top = `${Math.max(window.scrollY + 10, Math.min(y, maxTop))}px`;
+
   // 绑定事件
   bubble.querySelector("#omni-btn-quick-save").addEventListener("click", () => {
     sendClipToObsidian({ text: selectedText });
+  });
+
+  bubble.querySelector("#omni-btn-translate").addEventListener("click", () => {
+    toggleTranslateBox(bubble);
   });
 
   bubble.querySelector("#omni-btn-ai").addEventListener("click", () => {
@@ -78,6 +109,54 @@ function showBubble(x, y) {
   annotateBtn.addEventListener("click", () => {
     toggleAnnotationBox(bubble);
   });
+}
+
+async function toggleTranslateBox(bubble) {
+  let box = bubble.querySelector(".omni-translate-box");
+  if (box) {
+    box.remove();
+    return;
+  }
+
+  box = document.createElement("div");
+  box.className = "omni-translate-box";
+  box.innerHTML = `
+    <div class="omni-translate-result">⚡ 正在调用本地 RTX 4070 翻译中...</div>
+    <div style="display:none; justify-content:flex-end; gap:6px;" class="omni-tr-actions">
+      <button class="omni-btn" id="omni-btn-copy-tr">📋 复制译文</button>
+      <button class="omni-btn omni-btn-primary" id="omni-btn-save-tr">⚡ 双语存库</button>
+    </div>
+  `;
+  bubble.appendChild(box);
+
+  const resultEl = box.querySelector(".omni-translate-result");
+  const actionsEl = box.querySelector(".omni-tr-actions");
+  const resp = await callLocalApi("/api/translate", {
+    text: selectedText,
+    target_lang: "zh-CN",
+    engine: "gpu"
+  });
+
+  if (!currentBubble) return;
+  if (resp.ok && resp.data && resp.data.translated) {
+    const trText = resp.data.translated;
+    resultEl.innerText = trText;
+    actionsEl.style.display = "flex";
+    box.querySelector("#omni-btn-copy-tr").addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(trText);
+        showToast("✓ 译文已复制到剪贴板");
+      } catch (e) {
+        showToast("⚠ 复制失败", true);
+      }
+      removeBubble();
+    });
+    box.querySelector("#omni-btn-save-tr").addEventListener("click", () => {
+      sendClipToObsidian({ text: selectedText, comment: `🌐 译文：${trText}` });
+    });
+  } else {
+    resultEl.innerText = "⚠ 本地翻译服务未连接，请先启动桌面端 (27123)";
+  }
 }
 
 function toggleAnnotationBox(bubble) {
@@ -137,19 +216,12 @@ async function sendClipToObsidian({ text, comment = "", use_ai = false }) {
     use_ai: use_ai
   };
 
-  try {
-    const res = await fetch(`${API_BASE}/api/clip/text`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload)
-    });
-
-    if (res.ok) {
-      showToast("✓ 已成功存入 Obsidian 今日日记！");
-    } else {
-      showToast("⚠ 存入失败，请确认桌面服务已启动", true);
-    }
-  } catch (err) {
+  const resp = await callLocalApi("/api/clip/text", payload);
+  if (resp.ok) {
+    showToast("✓ 已成功存入 Obsidian 今日日记！");
+  } else if (resp.status) {
+    showToast("⚠ 存入失败，请确认桌面服务已启动", true);
+  } else {
     showToast("⚠ 无法连接到本地 OmniCapture 桌面服务 (27123)", true);
   }
 }
