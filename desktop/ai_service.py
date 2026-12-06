@@ -55,7 +55,7 @@ class AIService:
                         "contents": [{"parts": [{"text": prompt}]}],
                         "generationConfig": {"response_mime_type": "application/json"}
                     }
-                    resp = requests.post(url, json=payload, timeout=8)
+                    resp = requests.post(url, json=payload, timeout=(2.5, 8.0))
                     if resp.status_code == 200:
                         data = resp.json()
                         raw = data["candidates"][0]["content"]["parts"][0]["text"]
@@ -68,7 +68,7 @@ class AIService:
                         "messages": [{"role": "user", "content": prompt}],
                         "temperature": 0.2
                     }
-                    resp = requests.post(url, headers=headers, json=payload, timeout=8)
+                    resp = requests.post(url, headers=headers, json=payload, timeout=(2.5, 8.0))
                     if resp.status_code == 200:
                         content = resp.json()["choices"][0]["message"]["content"]
                         if "```json" in content:
@@ -79,7 +79,7 @@ class AIService:
             except Exception as e:
                 print(f"[AI API Warning] {e}")
 
-        # 2. 尝试本地 Ollama (如果已启动且能在3秒内响应)
+        # 2. 尝试本地 Ollama (如果已启动且能在极短时间内连接)
         try:
             ollama_prompt = (
                 "请对以下内容进行一句话总结与关键词提取，必须返回JSON格式：\n"
@@ -93,11 +93,13 @@ class AIService:
                 "format": "json",
                 "options": {"temperature": 0.2, "num_predict": 180}
             }
-            resp = requests.post("http://127.0.0.1:11434/api/generate", json=payload, timeout=4)
+            resp = requests.post("http://127.0.0.1:11434/api/generate", json=payload, timeout=(0.4, 3.5))
             if resp.status_code == 200:
                 raw_out = resp.json().get("response", "").strip()
                 if raw_out:
-                    return json.loads(raw_out)
+                    parsed = json.loads(raw_out)
+                    if isinstance(parsed, dict) and parsed.get("summary"):
+                        return parsed
         except Exception:
             pass
 

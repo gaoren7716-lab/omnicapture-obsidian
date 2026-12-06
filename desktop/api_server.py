@@ -49,6 +49,8 @@ class FullArticleRequest(BaseModel):
 class QuickJotRequest(BaseModel):
     text: str
     tags: Optional[List[str]] = None
+    quote: Optional[str] = ""
+    context: Optional[dict] = None
 
 @app.get("/api/health")
 def health():
@@ -143,6 +145,8 @@ def quick_jot(req: QuickJotRequest):
         raise HTTPException(status_code=400, detail="内容不能为空")
     result = writer.save_quick_jot(
         text=req.text,
-        tags=req.tags or ["闪念"]
+        tags=req.tags or ["闪念"],
+        quote=req.quote or "",
+        context=req.context,
     )
     return result

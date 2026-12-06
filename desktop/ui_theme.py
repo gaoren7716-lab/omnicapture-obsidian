@@ -36,6 +36,11 @@ THEMES = {
         "btn_neutral_bg": "#2E3140",   # 中性功能胶囊底
         "btn_neutral_hover": "#3A3D50",
         "btn_neutral_fg": "#E8EAF5",
+        "close_idle_bg": "#2E3140",
+        "close_idle_fg": "#C4C7D8",
+        "close_hover_bg": "#FF453A",
+        "close_hover_fg": "#FFFFFF",
+        "close_press_bg": "#D70015",
         "theme_toggle_icon": "☀️ 浅色模式",
     },
     "light": {
@@ -70,6 +75,11 @@ THEMES = {
         "btn_neutral_bg": "#E5E5EA",
         "btn_neutral_hover": "#DADAE0",
         "btn_neutral_fg": "#1D1D1F",
+        "close_idle_bg": "#E5E5EA",
+        "close_idle_fg": "#48484A",
+        "close_hover_bg": "#FF3B30",
+        "close_hover_fg": "#FFFFFF",
+        "close_press_bg": "#D70015",
         "theme_toggle_icon": "🌙 深色模式",
     }
 }
@@ -116,31 +126,59 @@ class ThemeManager:
 def make_window_draggable(window, *handles):
     """
     使任意 Tkinter 窗口可鼠标拖动（支持多个手柄区域和其子组件），
-    使用屏幕全局坐标 winfo_pointerx/y 实现丝滑平移，彻底避免抖动。
+    使用屏幕全局坐标 winfo_pointerx/y 实现丝滑平移，彻底避免抖动与拖出屏幕边界。
     """
+    window._drag_active = False
+
     def start_drag(event):
+        if getattr(event.widget, "_is_interactive", False):
+            window._drag_active = False
+            return
         try:
+            window._drag_active = True
             window._drag_start_x = window.winfo_pointerx() - window.winfo_x()
             window._drag_start_y = window.winfo_pointery() - window.winfo_y()
         except Exception:
-            pass
+            window._drag_active = False
 
     def do_drag(event):
+        if not getattr(window, "_drag_active", False):
+            return
+        if getattr(event.widget, "_is_interactive", False):
+            return
         try:
             cur_x = window.winfo_pointerx()
             cur_y = window.winfo_pointery()
             new_x = cur_x - window._drag_start_x
             new_y = cur_y - window._drag_start_y
+
+            w = max(window.winfo_width(), 200)
+            screen_w = window.winfo_screenwidth()
+            screen_h = window.winfo_screenheight()
+
+            # 确保窗口右上角关闭按钮与顶部标题栏始终保留在屏幕可达区域内
+            min_x = -w + 80
+            max_x = screen_w - 80
+            min_y = 0
+            max_y = screen_h - 48
+
+            new_x = max(min_x, min(max_x, new_x))
+            new_y = max(min_y, min(max_y, new_y))
             window.geometry(f"+{new_x}+{new_y}")
         except Exception:
             pass
+
+    def end_drag(event):
+        window._drag_active = False
 
     for handle in handles:
         if handle is None:
             continue
         handle.bind("<ButtonPress-1>", start_drag, add="+")
         handle.bind("<B1-Motion>", do_drag, add="+")
+        handle.bind("<ButtonRelease-1>", end_drag, add="+")
         for child in handle.winfo_children():
             if not getattr(child, "_is_interactive", False):
                 child.bind("<ButtonPress-1>", start_drag, add="+")
                 child.bind("<B1-Motion>", do_drag, add="+")
+                child.bind("<ButtonRelease-1>", end_drag, add="+")
