@@ -13,6 +13,7 @@ from apple_widgets import AppleCloseButton, ApplePillButton, apply_apple_window_
 from context_tracker import set_clipboard_text, set_clipboard_dib
 from toast_hud import ToastManager
 from pin_window import PinImageWindow
+from image_translator import translate_image_in_place
 
 
 def _load_pil_font(size: int = 16):
@@ -77,6 +78,21 @@ class TranslationDialog:
         inst = cls(parent, image=None, writer=writer, _reusable=True, _start_hidden=True)
         cls._shared_instance = inst
         inst.reopen_text(text, writer)
+        return inst
+
+    @classmethod
+    def open_bilingual_reusable(cls, parent, original_text: str, translated_text: str, writer: ObsidianWriter, image: Image.Image = None):
+        """从原位译图一键切换至双语文本/Obsidian入库视图（免二次OCR与翻译）"""
+        inst = cls._shared_instance
+        try:
+            if inst and inst.dialog and inst.dialog.winfo_exists():
+                inst.reopen_bilingual(original_text, translated_text, writer, image=image)
+                return inst
+        except Exception:
+            pass
+        inst = cls(parent, image=None, writer=writer, _reusable=True, _start_hidden=True)
+        cls._shared_instance = inst
+        inst.reopen_bilingual(original_text, translated_text, writer, image=image)
         return inst
 
     @classmethod
@@ -216,6 +232,50 @@ class TranslationDialog:
             self._closed = False
             self.status_lbl.config(text="输入或粘贴原文后，按 Ctrl+Enter 立即翻译", fg=self.theme["text_muted"])
             self.txt_orig.focus_set()
+
+    def reopen_bilingual(self, original_text: str, translated_text: str, writer: ObsidianWriter = None, image: Image.Image = None):
+        """预填原文与译文直接打开（仅后台毫秒级生成 AI 洞察）"""
+        if writer is not None:
+            self.writer = writer
+            self.ai_service = AIService(config_path=getattr(writer, "config_path", None))
+        self.image = image
+        self._is_saving = False
+        self.ai_data = None
+        self.original_text = (original_text or "").strip()
+        self.translated_text = (translated_text or "").strip()
+
+        self._reset_ui_for_reopen()
+        self._closed = False
+        self._req_id += 1
+        req_id = self._req_id
+        self.status_lbl.config(text="✓ 已同步原位双语文本", fg=self.theme["accent_green"])
+        self.dialog.deiconify()
+        self.dialog.lift()
+        self.dialog.focus_force()
+
+        if not self._poll_after_id:
+            self._poll_after_id = self.dialog.after(15, self._poll_ui_queue)
+
+        def _ai_worker():
+            src = self.translated_text or self.original_text
+            if not src:
+                return
+            ai_res = self.ai_service.analyze_content(src, is_translation=True)
+            if self._closed or req_id != self._req_id:
+                return
+            self.ai_data = ai_res
+
+            def _apply_ai():
+                self.txt_ai.delete("1.0", tk.END)
+                summary = self.ai_data.get("summary", "")
+                key_pts = "\n".join([f"• {p}" for p in self.ai_data.get("key_points", [])])
+                links = " | ".join([f"[[{w}]]" for w in self.ai_data.get("wikilinks", [])])
+                tags = " ".join([f"#{t}" for t in self.ai_data.get("tags", [])])
+                self.txt_ai.insert(tk.END, f"💡 {summary}\n\n{key_pts}\n\n🔗 {links}  {tags}")
+
+            self._safe_ui(_apply_ai, req_id)
+
+        threading.Thread(target=_ai_worker, daemon=True).start()
 
     def _reset_ui_for_reopen(self):
         self._hide_history_panel()
@@ -1249,6 +1309,459 @@ class OCRExtractDialog:
         self.btn_save.set_text("存入 Obsidian")
         self.btn_save.set_enabled(True)
         self.status_lbl.config(text=f"保存失败：{err_msg[:36]}", fg=self.theme["close_hover_bg"])
+
+
+class ImageTranslationOverlayWindow:
+    """方案 B：原位图片视觉翻译浮窗（默认原位汉化 -> 按住 Space 透视原图 -> 一键置顶贴图 / 一键切双语存库）"""
+    _shared_instance = None
+
+    LANG_MODES = [
+        ("zh-CN", "→ 中文"),
+        ("en", "→ 英文"),
+        ("ja", "→ 日文"),
+    ]
+
+    @classmethod
+    def prewarm(cls, parent, writer: ObsidianWriter):
+        try:
+            if cls._shared_instance and cls._shared_instance.dialog and cls._shared_instance.dialog.winfo_exists():
+                return cls._shared_instance
+        except Exception:
+            pass
+        inst = cls(parent, image=None, writer=writer, _reusable=True, _start_hidden=True)
+        cls._shared_instance = inst
+        return inst
+
+    @classmethod
+    def open_reusable(cls, parent, image: Image.Image, writer: ObsidianWriter, anchor_pos: tuple[int, int] = None):
+        inst = cls._shared_instance
+        try:
+            if inst and inst.dialog and inst.dialog.winfo_exists():
+                inst.reopen(image, writer, anchor_pos=anchor_pos)
+                return inst
+        except Exception:
+            pass
+        inst = cls(parent, image=image, writer=writer, _reusable=True, _start_hidden=False, anchor_pos=anchor_pos)
+        cls._shared_instance = inst
+        return inst
+
+    @classmethod
+    def destroy_shared(cls):
+        inst = cls._shared_instance
+        cls._shared_instance = None
+        if inst is not None:
+            inst._reusable = False
+            inst._closed = True
+            try:
+                if inst.dialog and inst.dialog.winfo_exists():
+                    inst.dialog.destroy()
+            except Exception:
+                pass
+
+    def __init__(self, parent, image: Image.Image, writer: ObsidianWriter, _reusable: bool = False, _start_hidden: bool = False, anchor_pos: tuple[int, int] = None):
+        self.parent = parent
+        self.writer = writer
+        self.theme = ThemeManager.load_theme()
+        self._applied_theme_name = self.theme["name"]
+        self._reusable = _reusable
+        self._closed = False
+        self._req_id = 0
+        self._ui_queue = queue.Queue()
+        self._poll_after_id = None
+        self._lang_idx = 0
+        self._showing_orig = False
+        self._photo_tk = None
+        self._anchor_pos = anchor_pos
+
+        self.original_image = image.convert("RGB") if image is not None else None
+        self.translated_image = None
+        self.original_text = ""
+        self.translated_text = ""
+
+        self.dialog = tk.Toplevel(parent)
+        self.dialog.title("OmniCapture 原位译图")
+        self.dialog.attributes("-topmost", True)
+        self.dialog.overrideredirect(True)
+
+        self._build_ui()
+        self.apply_theme()
+
+        self.dialog.bind("<Escape>", lambda e: self._close())
+        self.dialog.bind("<KeyPress-space>", self._on_space_press)
+        self.dialog.bind("<KeyRelease-space>", self._on_space_release)
+
+        if _start_hidden:
+            self._closed = True
+            self.dialog.withdraw()
+        else:
+            self._fit_and_position_window(self.original_image)
+            self._display_current_image()
+            self._start_active_session()
+
+    def _build_ui(self):
+        th = self.theme
+        self.outer_frame = tk.Frame(self.dialog, padx=1, pady=1)
+        self.outer_frame.pack(fill="both", expand=True)
+
+        self.main_frame = tk.Frame(self.outer_frame, padx=10, pady=8)
+        self.main_frame.pack(fill="both", expand=True)
+
+        # 顶栏：状态提示 + 原图/译图 | 语种 | 📌 贴图 | 📝 双语/存库 | 📋 复制译图 | ✕
+        self.top_bar = tk.Frame(self.main_frame)
+        self.top_bar.pack(fill="x", pady=(0, 8))
+
+        self.close_btn = AppleCloseButton(
+            self.top_bar,
+            command=self._close,
+            size=26,
+            parent_bg=th["bg_root"],
+            idle_bg=th["close_idle_bg"],
+            idle_fg=th["close_idle_fg"],
+            hover_bg=th["close_hover_bg"],
+            hover_fg=th["close_hover_fg"],
+            press_bg=th["close_press_bg"],
+        )
+        self.close_btn.pack(side="right", padx=(6, 0))
+
+        self.btn_copy = ApplePillButton(
+            self.top_bar,
+            text="📋 复制译图",
+            command=self.copy_translated_image,
+            width=92,
+            height=26,
+            bg_color=th["bg_root"],
+            pill_color=th["btn_pill_bg"],
+            hover_color=th["btn_pill_hover"],
+            text_color=th["btn_pill_fg"],
+            font=("Microsoft YaHei UI", 8, "bold"),
+        )
+        self.btn_copy.pack(side="right", padx=(6, 0))
+
+        self.btn_bilingual = ApplePillButton(
+            self.top_bar,
+            text="📝 双语/存库",
+            command=self.open_bilingual,
+            width=96,
+            height=26,
+            bg_color=th["bg_root"],
+            pill_color=th["btn_neutral_bg"],
+            hover_color=th["btn_neutral_hover"],
+            text_color=th["btn_neutral_fg"],
+            outline_color=th["btn_neutral_border"],
+            font=("Microsoft YaHei UI", 8),
+        )
+        self.btn_bilingual.pack(side="right", padx=(5, 0))
+
+        self.btn_pin = ApplePillButton(
+            self.top_bar,
+            text="📌 贴图",
+            command=self.pin_translated,
+            width=68,
+            height=26,
+            bg_color=th["bg_root"],
+            pill_color=th["btn_neutral_bg"],
+            hover_color=th["btn_neutral_hover"],
+            text_color=th["accent_orange"],
+            outline_color=th["btn_neutral_border"],
+            font=("Microsoft YaHei UI", 8, "bold"),
+        )
+        self.btn_pin.pack(side="right", padx=(5, 0))
+
+        self.lang_btn = ApplePillButton(
+            self.top_bar,
+            text=self.LANG_MODES[self._lang_idx][1],
+            command=self.cycle_lang_mode,
+            width=64,
+            height=26,
+            bg_color=th["bg_root"],
+            pill_color=th["btn_neutral_bg"],
+            hover_color=th["btn_neutral_hover"],
+            text_color=th["accent_blue"],
+            outline_color=th["btn_neutral_border"],
+            font=("Microsoft YaHei UI", 8, "bold"),
+        )
+        self.lang_btn.pack(side="right", padx=(5, 0))
+
+        self.peek_btn = ApplePillButton(
+            self.top_bar,
+            text="原图",
+            command=self.toggle_peek,
+            width=50,
+            height=26,
+            bg_color=th["bg_root"],
+            pill_color=th["btn_neutral_bg"],
+            hover_color=th["btn_neutral_hover"],
+            text_color=th["btn_neutral_fg"],
+            outline_color=th["btn_neutral_border"],
+            font=("Microsoft YaHei UI", 8),
+        )
+        self.peek_btn.pack(side="right", padx=(5, 0))
+
+        self.status_lbl = tk.Label(
+            self.top_bar,
+            text="⚡ 原位翻译中...",
+            font=("Microsoft YaHei UI", 9, "bold"),
+            anchor="w",
+        )
+        self.status_lbl.pack(side="left", padx=(4, 8))
+
+        make_window_draggable(self.dialog, self.top_bar, self.status_lbl)
+
+        self.img_card = tk.Frame(self.main_frame, padx=1, pady=1)
+        self.img_card.pack(fill="both", expand=True)
+        self.img_lbl = tk.Label(self.img_card, bd=0, highlightthickness=0)
+        self.img_lbl.pack(fill="both", expand=True)
+
+    def apply_theme(self):
+        th = self.theme
+        self._applied_theme_name = th["name"]
+        self.dialog.configure(bg=th["bg_root"])
+        self.outer_frame.configure(bg=th["bg_outer_border"])
+        self.main_frame.configure(bg=th["bg_root"])
+        self.top_bar.configure(bg=th["bg_root"])
+        self.status_lbl.configure(fg=th["text_primary"], bg=th["bg_root"])
+        self.img_card.configure(bg=th["input_border"])
+        self.img_lbl.configure(bg=th["bg_input"])
+
+        self.close_btn.update_colors(
+            th["bg_root"], th["close_idle_bg"], th["close_idle_fg"],
+            th["close_hover_bg"], th["close_hover_fg"], th["close_press_bg"],
+        )
+        self.btn_copy.update_colors(th["bg_root"], th["btn_pill_bg"], th["btn_pill_hover"], th["btn_pill_fg"])
+        self.btn_bilingual.update_colors(th["bg_root"], th["btn_neutral_bg"], th["btn_neutral_hover"], th["btn_neutral_fg"], th["btn_neutral_border"])
+        self.btn_pin.update_colors(th["bg_root"], th["btn_neutral_bg"], th["btn_neutral_hover"], th["accent_orange"], th["btn_neutral_border"])
+        self.lang_btn.update_colors(th["bg_root"], th["btn_neutral_bg"], th["btn_neutral_hover"], th["accent_blue"], th["btn_neutral_border"])
+        self._sync_peek_btn_style()
+
+    def _sync_peek_btn_style(self):
+        th = self.theme
+        if self._showing_orig:
+            self.peek_btn.update_colors(th["bg_root"], th["accent_blue"], th["accent_blue_hover"], "#FFFFFF", th["accent_blue"], text="译图")
+        else:
+            self.peek_btn.update_colors(th["bg_root"], th["btn_neutral_bg"], th["btn_neutral_hover"], th["btn_neutral_fg"], th["btn_neutral_border"], text="原图")
+
+    def _fit_and_position_window(self, pil_img: Image.Image = None):
+        sw = self.dialog.winfo_screenwidth()
+        sh = self.dialog.winfo_screenheight()
+        iw, ih = pil_img.size if pil_img is not None else (640, 360)
+
+        max_w = max(560, int(sw * 0.85))
+        max_h = max(320, int(sh * 0.82))
+        scale = min(1.0, max_w / max(1, iw), (max_h - 64) / max(1, ih))
+        disp_w = max(540, int(round(iw * scale)) + 24)
+        disp_h = max(140, int(round(ih * scale)) + 60)
+
+        if self._anchor_pos is not None:
+            ax, ay = self._anchor_pos
+            x = max(12, min(sw - disp_w - 12, ax - 10))
+            y = max(12, min(sh - disp_h - 12, ay - 46))
+        else:
+            x = max(12, (sw - disp_w) // 2)
+            y = max(12, (sh - disp_h) // 2 - 20)
+
+        self.dialog.geometry(f"{disp_w}x{disp_h}+{x}+{y}")
+        self.dialog.update_idletasks()
+        apply_apple_window_corners(self.dialog, radius=16)
+
+    def _display_current_image(self):
+        target = self.original_image if (self._showing_orig or self.translated_image is None) else self.translated_image
+        if target is None:
+            return
+        sw = self.dialog.winfo_screenwidth()
+        sh = self.dialog.winfo_screenheight()
+        iw, ih = target.size
+        max_w = max(520, int(sw * 0.84))
+        max_h = max(240, int(sh * 0.78))
+        scale = min(1.0, max_w / max(1, iw), max_h / max(1, ih))
+        shown = target.resize((max(1, int(round(iw * scale))), max(1, int(round(ih * scale)))), Image.Resampling.LANCZOS) if scale < 0.999 else target
+        self._photo_tk = ImageTk.PhotoImage(shown)
+        self.img_lbl.configure(image=self._photo_tk)
+
+    def reopen(self, image: Image.Image, writer: ObsidianWriter = None, anchor_pos: tuple[int, int] = None):
+        if writer is not None:
+            self.writer = writer
+        while not self._ui_queue.empty():
+            try:
+                self._ui_queue.get_nowait()
+            except Exception:
+                break
+
+        new_theme = ThemeManager.load_theme()
+        if new_theme["name"] != self._applied_theme_name:
+            self.theme = new_theme
+            self.apply_theme()
+
+        self.original_image = image.convert("RGB") if image is not None else None
+        self.translated_image = None
+        self.original_text = ""
+        self.translated_text = ""
+        self._showing_orig = False
+        self._anchor_pos = anchor_pos
+        self._sync_peek_btn_style()
+        self.status_lbl.config(text="⚡ 正在识别排版并原位翻译...", fg=self.theme["accent_blue"])
+
+        self._fit_and_position_window(self.original_image)
+        self._display_current_image()
+        self.dialog.deiconify()
+        self._start_active_session()
+
+    def _start_active_session(self):
+        self._closed = False
+        self._req_id += 1
+        req_id = self._req_id
+        self.dialog.lift()
+        self.dialog.focus_force()
+        if self._poll_after_id:
+            try:
+                self.dialog.after_cancel(self._poll_after_id)
+            except Exception:
+                pass
+        self._poll_after_id = self.dialog.after(15, self._poll_ui_queue)
+        threading.Thread(target=self._async_render, args=(req_id,), daemon=True).start()
+
+    def _safe_ui(self, fn, req_id=None):
+        if not self._closed and (req_id is None or req_id == self._req_id):
+            self._ui_queue.put((req_id, fn))
+
+    def _poll_ui_queue(self):
+        self._poll_after_id = None
+        if self._closed:
+            return
+        try:
+            while not self._ui_queue.empty():
+                rid, fn = self._ui_queue.get_nowait()
+                if rid is None or rid == self._req_id:
+                    fn()
+        except Exception:
+            pass
+        if not self._closed:
+            try:
+                if self.dialog and self.dialog.winfo_exists():
+                    self._poll_after_id = self.dialog.after(15, self._poll_ui_queue)
+            except Exception:
+                pass
+
+    def _async_render(self, req_id: int):
+        img_snap = self.original_image
+        if img_snap is None:
+            return
+        lang = self.LANG_MODES[self._lang_idx][0]
+        res = translate_image_in_place(img_snap, target_lang=lang, engine="gpu")
+        if self._closed or req_id != self._req_id:
+            return
+
+        self.translated_image = res.get("translated_image") or img_snap
+        self.original_text = res.get("original_text", "")
+        self.translated_text = res.get("translated_text", "")
+        cnt = int(res.get("block_count", 0))
+        ms = float(res.get("elapsed_ms", 0.0))
+
+        def _apply():
+            self._display_current_image()
+            if cnt > 0:
+                self.status_lbl.config(
+                    text=f"✓ 原位译图 ({cnt}块 · {ms:.0f}ms) · 按住 Space 看原图",
+                    fg=self.theme["accent_green"],
+                )
+            else:
+                self.status_lbl.config(text="未检测到可翻译文字", fg=self.theme["accent_orange"])
+
+        self._safe_ui(_apply, req_id)
+
+    def _on_space_press(self, event=None):
+        if not self._showing_orig:
+            self._showing_orig = True
+            self._sync_peek_btn_style()
+            self._display_current_image()
+            self.status_lbl.config(text="👁 原图对比（松手恢复译图）", fg=self.theme["accent_blue"])
+
+    def _on_space_release(self, event=None):
+        if self._showing_orig:
+            self._showing_orig = False
+            self._sync_peek_btn_style()
+            self._display_current_image()
+            self.status_lbl.config(text="✓ 已切回原位译图 · 按住 Space 看原图", fg=self.theme["accent_green"])
+
+    def toggle_peek(self):
+        self._showing_orig = not self._showing_orig
+        self._sync_peek_btn_style()
+        self._display_current_image()
+
+    def cycle_lang_mode(self):
+        self._lang_idx = (self._lang_idx + 1) % len(self.LANG_MODES)
+        self.lang_btn.set_text(self.LANG_MODES[self._lang_idx][1])
+        self._showing_orig = False
+        self._sync_peek_btn_style()
+        self.status_lbl.config(text="⚡ 切换语种，正在重新渲染...", fg=self.theme["accent_blue"])
+        self._start_active_session()
+
+    def copy_translated_image(self):
+        img = self.translated_image or self.original_image
+        if img is None:
+            return
+        try:
+            output = io.BytesIO()
+            img.convert("RGB").save(output, "BMP")
+            data = output.getvalue()[14:]
+            output.close()
+            set_clipboard_dib(data)
+            ToastManager.show("📋 原位译图已复制到剪贴板", "success")
+            self._close()
+        except Exception as e:
+            ToastManager.show(f"⚠ 复制失败: {str(e)[:24]}", "error")
+
+    def pin_translated(self):
+        img = self.translated_image or self.original_image
+        if img is None:
+            return
+        try:
+            px = self.dialog.winfo_x()
+            py = self.dialog.winfo_y() + 42
+        except Exception:
+            px, py = 120, 120
+        writer = self.writer
+        parent = self.parent
+        self._close()
+        pin = PinImageWindow(parent, img, writer=writer, x=px, y=py)
+        ToastManager.show("📌 已将译图钉在屏幕（滚轮缩放 / Esc 关闭）", "info")
+        return pin
+
+    def open_bilingual(self):
+        orig = self.original_text
+        tr = self.translated_text
+        img = self.original_image
+        writer = self.writer
+        parent = self.parent
+        self._close()
+        if orig and tr:
+            return TranslationDialog.open_bilingual_reusable(parent, orig, tr, writer, image=img)
+        if img is not None:
+            return TranslationDialog.open_reusable(parent, img, writer)
+        return None
+
+    def _close(self):
+        self._closed = True
+        self._req_id += 1
+        if self._poll_after_id:
+            try:
+                self.dialog.after_cancel(self._poll_after_id)
+            except Exception:
+                pass
+            self._poll_after_id = None
+        if self._reusable:
+            try:
+                if self.dialog and self.dialog.winfo_exists():
+                    self.dialog.withdraw()
+            except Exception:
+                pass
+            self.original_image = None
+            self.translated_image = None
+            self._photo_tk = None
+        else:
+            try:
+                self.dialog.destroy()
+            except Exception:
+                pass
 
 
 class ScreenCaptureTool:
@@ -2340,9 +2853,12 @@ class ScreenCaptureTool:
     def trigger_translation(self):
         if not self.crop_box:
             return
+        x1, y1, _, _ = self.crop_box
+        vx = getattr(self, "_vscreen_left", 0)
+        vy = getattr(self, "_vscreen_top", 0)
         final_img = self.get_annotated_image()
         self.close()
-        TranslationDialog.open_reusable(self.root, final_img, self.writer)
+        ImageTranslationOverlayWindow.open_reusable(self.root, final_img, self.writer, anchor_pos=(x1 + vx, y1 + vy))
 
     def save_to_obsidian(self):
         if not self.crop_box:

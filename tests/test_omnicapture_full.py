@@ -25,7 +25,7 @@ import context_tracker
 import translation_service
 from ui_theme import ThemeManager, THEMES
 from quick_jot import QuickJotWindow
-from screen_capture import ScreenCaptureTool, OCRExtractDialog, TranslationDialog
+from screen_capture import ScreenCaptureTool, OCRExtractDialog, TranslationDialog, ImageTranslationOverlayWindow
 from toast_hud import ToastManager
 from pin_window import PinImageWindow
 import settings_dialog
@@ -1357,6 +1357,112 @@ class TestOmniCaptureFull(unittest.TestCase):
 
             tool.destroy()
         finally:
+            ToastManager.close_all()
+            ToastManager._polling = False
+            root.destroy()
+
+    # 17. 方案 B：原位图片视觉翻译（分栏聚块、自适应渲染、Space 原图对比、贴图、一键切双语存库）
+    def test_17_inplace_image_translation_b(self):
+        import image_translator
+        from apple_widgets import prewarm_fonts
+
+        # 1) 验证分栏聚块：左侧导航菜单独立成块、右侧多行段落合并成整块
+        raw_lines = [
+            {"box": [18, 14, 93, 29], "text": "DevTools"},
+            {"box": [18, 52, 65, 68], "text": "Devices"},
+            {"box": [18, 82, 55, 98], "text": "Pages"},
+            {"box": [196, 94, 680, 108], "text": "Turning on this setting allows external apps."},
+            {"box": [196, 111, 640, 125], "text": "This includes read access to saved data."},
+        ]
+        blocks = image_translator.cluster_text_blocks(raw_lines, 770, 360)
+        self.assertEqual(len(blocks), 4, f"左侧3个短菜单应各自独立、右侧2行连续段落应合并为1块，实际 {len(blocks)}")
+        self.assertIn("external apps. This includes", blocks[3]["text"])
+
+        # 2) 验证浅底/深底自适应渲染及前置蓝色复选框保护
+        light_ui = Image.new("RGB", (380, 120), (255, 255, 255))
+        light_draw = ImageDraw.Draw(light_ui)
+        light_draw.rectangle([20, 34, 34, 48], fill=(0, 102, 204))  # 蓝色复选框
+        light_draw.rectangle([42, 34, 240, 49], fill=(245, 245, 245))
+        rendered_light = image_translator.render_translated_overlay(
+            light_ui,
+            [{"box": [20, 34, 240, 49], "text": "Enable debugging", "line_count": 1, "avg_line_h": 15.0}],
+            ["启用远程调试"],
+        )
+        # 复选框中心 (27, 41) 必须保持蓝色，不被白底覆盖
+        cb_px = rendered_light.getpixel((27, 41))
+        self.assertGreater(cb_px[2], cb_px[0] + 80, f"前置蓝色复选框应被保护不遮挡，实际像素 {cb_px}")
+
+        dark_ui = Image.new("RGB", (380, 120), (20, 21, 25))
+        rendered_dark = image_translator.render_translated_overlay(
+            dark_ui,
+            [{"box": [24, 30, 260, 50], "text": "Dark Mode Title", "line_count": 1, "avg_line_h": 20.0}],
+            ["深色模式标题"],
+        )
+        self.assertEqual(rendered_dark.size, (380, 120))
+
+        # 3) 验证 ImageTranslationOverlayWindow 复用弹出、Space 透视、置顶贴图与一键切双语弹窗
+        writer, _, _ = make_temp_writer(self.tmp_dir)
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            prewarm_fonts(root)
+            ToastManager.init(root)
+            ImageTranslationOverlayWindow.prewarm(root, writer)
+            TranslationDialog.prewarm(root, writer)
+            root.update()
+
+            src_img = make_test_image(420, 220, (250, 250, 250))
+            tr_img = make_test_image(420, 220, (240, 248, 255))
+            mock_payload = {
+                "translated_image": tr_img,
+                "blocks": [{"box": [20, 20, 200, 45], "text": "Hello World", "line_count": 1, "avg_line_h": 25.0}],
+                "translations": ["你好世界"],
+                "original_text": "Hello World",
+                "translated_text": "你好世界",
+                "block_count": 1,
+                "elapsed_ms": 185.0,
+            }
+
+            with patch("screen_capture.translate_image_in_place", return_value=mock_payload):
+                ov = ImageTranslationOverlayWindow.open_reusable(root, src_img, writer, anchor_pos=(100, 100))
+                deadline = time.time() + 1.5
+                while time.time() < deadline:
+                    root.update()
+                    if ov.translated_image is not None:
+                        break
+                    time.sleep(0.02)
+
+                self.assertEqual(ov.translated_text, "你好世界")
+                self.assertEqual(ov.close_btn.winfo_ismapped(), 1)
+                self.assertGreater(ov.close_btn.winfo_rootx(), ov.btn_copy.winfo_rootx())
+
+                # 按住 Space 切原图，松手恢复译图
+                ov._on_space_press()
+                self.assertTrue(ov._showing_orig)
+                ov._on_space_release()
+                self.assertFalse(ov._showing_orig)
+
+                # 一键切双语/存库视图，验证原文译文免重算直接填入 TranslationDialog
+                bi_dlg = ov.open_bilingual()
+                root.update()
+                self.assertTrue(ov._closed)
+                self.assertIsNotNone(bi_dlg)
+                self.assertIn("Hello World", bi_dlg.txt_orig.get("1.0", tk.END))
+                self.assertIn("你好世界", bi_dlg.txt_trans.get("1.0", tk.END))
+                bi_dlg._close()
+
+                # 一键置顶贴图验证
+                ov2 = ImageTranslationOverlayWindow.open_reusable(root, src_img, writer, anchor_pos=(120, 120))
+                ov2.translated_image = tr_img
+                pin = ov2.pin_translated()
+                root.update()
+                self.assertTrue(ov2._closed)
+                self.assertIsNotNone(pin)
+                pin.close()
+        finally:
+            ImageTranslationOverlayWindow.destroy_shared()
+            TranslationDialog.destroy_shared()
+            OCRExtractDialog.destroy_shared()
             ToastManager.close_all()
             ToastManager._polling = False
             root.destroy()

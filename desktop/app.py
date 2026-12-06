@@ -34,7 +34,7 @@ except Exception:
 
 from obsidian_writer import ObsidianWriter
 from quick_jot import QuickJotWindow
-from screen_capture import ScreenCaptureTool, OCRExtractDialog, TranslationDialog
+from screen_capture import ScreenCaptureTool, OCRExtractDialog, TranslationDialog, ImageTranslationOverlayWindow
 from context_tracker import get_foreground_context, capture_selected_text
 from toast_hud import ToastManager
 from pin_window import PinImageWindow
@@ -350,6 +350,7 @@ class OmniCaptureApp:
         self.capture_tool.destroy()
         OCRExtractDialog.destroy_shared()
         TranslationDialog.destroy_shared()
+        ImageTranslationOverlayWindow.destroy_shared()
         if self.settings_dialog and self.settings_dialog.is_visible():
             self.settings_dialog.close()
         PinImageWindow.close_all()
@@ -371,6 +372,7 @@ class OmniCaptureApp:
             self.capture_tool.prewarm()
             OCRExtractDialog.prewarm(self.root, self.writer)
             TranslationDialog.prewarm(self.root, self.writer)
+            ImageTranslationOverlayWindow.prewarm(self.root, self.writer)
         except Exception as e:
             print(f"[Prewarm Warning] {e}")
 
