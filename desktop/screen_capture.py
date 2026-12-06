@@ -1295,6 +1295,8 @@ class ScreenCaptureTool:
         self._mag_photo = None
         self._mag_hex = "#000000"
         self._mag_visible = False
+        self._last_click_info = None
+        self._move_drag_started = False
 
     @property
     def window(self):
@@ -1451,6 +1453,8 @@ class ScreenCaptureTool:
         self.last_pen_point = None
         self._is_drawing = False
         self._drag_mode = None
+        self._move_drag_started = False
+        self._last_click_info = None
         self._step_counter = 1
         self.select_color(self.PALETTE_COLORS[0])
 
@@ -1913,32 +1917,56 @@ class ScreenCaptureTool:
         self._text_entry_win_id = None
 
     def on_mouse_down(self, event):
+        if not self._active:
+            return
         x, y = event.x, event.y
         if self.crop_box is None:
             self.start_x = x
             self.start_y = y
             self._is_drawing = False
             self._drag_mode = None
+            self._last_click_info = None
             return
+
+        x1, y1, x2, y2 = self.crop_box
+        inside_crop = (x1 <= x <= x2 and y1 <= y <= y2)
+
+        # 高分屏容差双击完成截图（≤420ms 且 ≤12px 移动，任意工具模式下均有效，文本输入中除外）
+        if inside_crop and self._text_entry is None and self._last_click_info is not None:
+            last_ts, last_x, last_y, added_step = self._last_click_info
+            if (time.monotonic() - last_ts) <= 0.42 and abs(x - last_x) <= 12 and abs(y - last_y) <= 12:
+                self._last_click_info = None
+                self._is_drawing = False
+                self._drag_mode = None
+                if added_step:
+                    self.undo()
+                self.copy_to_clipboard_and_close()
+                return
+
+        if inside_crop and self._text_entry is None and self.current_tool != "text":
+            self._last_click_info = (time.monotonic(), x, y, self.current_tool == "step")
+        else:
+            self._last_click_info = None
 
         if self.current_tool is None:
             hit = self._hit_test_handle(x, y)
-            x1, y1, x2, y2 = self.crop_box
             if hit:
                 self._drag_mode = hit
+                self._move_drag_started = True
                 self._orig_crop_box = (x1, y1, x2, y2)
                 self._drag_ref_x = x
                 self._drag_ref_y = y
+                self._last_click_info = None
                 return
-            if x1 <= x <= x2 and y1 <= y <= y2:
+            if inside_crop:
                 self._drag_mode = "move"
+                self._move_drag_started = False
                 self._orig_crop_box = (x1, y1, x2, y2)
                 self._drag_ref_x = x
                 self._drag_ref_y = y
                 return
 
-        x1, y1, x2, y2 = self.crop_box
-        if self.current_tool and x1 <= x <= x2 and y1 <= y <= y2:
+        if self.current_tool and inside_crop:
             if self.current_tool == "step":
                 col = self.current_color
                 num = self._step_counter
@@ -1973,6 +2001,8 @@ class ScreenCaptureTool:
         )
 
     def on_mouse_drag(self, event):
+        if not self._active:
+            return
         x = max(0, min(self.screen_w, event.x))
         y = max(0, min(self.screen_h, event.y))
         if self.crop_box is None and self.start_x is not None:
@@ -1981,6 +2011,11 @@ class ScreenCaptureTool:
             ox1, oy1, ox2, oy2 = self._orig_crop_box
             dx = x - self._drag_ref_x
             dy = y - self._drag_ref_y
+            if self._drag_mode == "move" and not self._move_drag_started:
+                if abs(dx) <= 4 and abs(dy) <= 4:
+                    return
+                self._move_drag_started = True
+            self._last_click_info = None
             nx1, ny1, nx2, ny2 = ox1, oy1, ox2, oy2
 
             if self._drag_mode == "move":
@@ -2003,6 +2038,8 @@ class ScreenCaptureTool:
             self._update_handles_coords(nx1, ny1, nx2, ny2, show=True)
             self._reposition_toolbar(nx1, ny1, nx2, ny2)
         elif self._is_drawing and self.current_tool and self.crop_box:
+            if abs(x - self.draw_start_x) > 4 or abs(y - self.draw_start_y) > 4:
+                self._last_click_info = None
             col = self.current_color
             if self.current_tool == "rect":
                 self.preview_rect(self.draw_start_x, self.draw_start_y, x, y, col)
@@ -2019,6 +2056,8 @@ class ScreenCaptureTool:
                 self.last_pen_point = (x, y)
 
     def on_mouse_up(self, event):
+        if not self._active:
+            return
         x = max(0, min(self.screen_w, event.x))
         y = max(0, min(self.screen_h, event.y))
         if self.crop_box is None and self.start_x is not None:
@@ -2032,36 +2071,48 @@ class ScreenCaptureTool:
             else:
                 self.close()
         elif self._drag_mode:
+            moved = (self._drag_mode != "move" or self._move_drag_started)
             self._drag_mode = None
-            x1, y1, x2, y2 = self.crop_box
-            self.cropped_img = self.full_screenshot.crop(self.crop_box).copy()
-            self._reposition_toolbar(x1, y1, x2, y2)
+            self._move_drag_started = False
+            if moved and self.crop_box:
+                x1, y1, x2, y2 = self.crop_box
+                self.cropped_img = self.full_screenshot.crop(self.crop_box).copy()
+                self._reposition_toolbar(x1, y1, x2, y2)
         elif self._is_drawing and self.current_tool and self.crop_box:
             self.canvas.delete("preview")
             col = self.current_color
-            if self.current_tool == "rect":
-                self.canvas.create_rectangle(self.draw_start_x, self.draw_start_y, x, y, outline=col, width=3, tags="annotation")
-                self.drawing_layers.append(("rect", self.draw_start_x, self.draw_start_y, x, y, col))
-            elif self.current_tool == "arrow":
-                self.canvas.create_line(
-                    self.draw_start_x, self.draw_start_y, x, y,
-                    fill=col, width=3, arrow=tk.LAST, arrowshape=(12, 15, 6), tags="annotation",
-                )
-                self.drawing_layers.append(("arrow", self.draw_start_x, self.draw_start_y, x, y, col))
-            elif self.current_tool == "pen":
-                if len(self.current_pen_points) > 1:
-                    self.drawing_layers.append(("pen", list(self.current_pen_points), col))
-            elif self.current_tool == "mosaic":
-                self.apply_mosaic(self.draw_start_x, self.draw_start_y, x, y)
+            has_span = abs(x - self.draw_start_x) > 4 or abs(y - self.draw_start_y) > 4
+            if has_span:
+                if self.current_tool == "rect":
+                    self.canvas.create_rectangle(self.draw_start_x, self.draw_start_y, x, y, outline=col, width=3, tags="annotation")
+                    self.drawing_layers.append(("rect", self.draw_start_x, self.draw_start_y, x, y, col))
+                elif self.current_tool == "arrow":
+                    self.canvas.create_line(
+                        self.draw_start_x, self.draw_start_y, x, y,
+                        fill=col, width=3, arrow=tk.LAST, arrowshape=(12, 15, 6), tags="annotation",
+                    )
+                    self.drawing_layers.append(("arrow", self.draw_start_x, self.draw_start_y, x, y, col))
+                elif self.current_tool == "pen":
+                    if len(self.current_pen_points) > 1:
+                        self.drawing_layers.append(("pen", list(self.current_pen_points), col))
+                elif self.current_tool == "mosaic":
+                    self.apply_mosaic(self.draw_start_x, self.draw_start_y, x, y)
             self._is_drawing = False
 
     def on_double_click(self, event):
-        if self.current_tool is not None:
+        if not self._active or self._text_entry is not None:
             return
         x, y = event.x, event.y
         if self.crop_box:
             x1, y1, x2, y2 = self.crop_box
             if x1 <= x <= x2 and y1 <= y <= y2:
+                if self._last_click_info is not None:
+                    _, lx, ly, added_step = self._last_click_info
+                    if added_step and abs(x - lx) <= 12 and abs(y - ly) <= 12:
+                        self.undo()
+                self._last_click_info = None
+                self._is_drawing = False
+                self._drag_mode = None
                 self.copy_to_clipboard_and_close()
 
     def redraw_selection(self, x1, y1, x2, y2):
@@ -2332,8 +2383,12 @@ class ScreenCaptureTool:
             except tk.TclError:
                 pass
         self.crop_box = None
+        self.start_x = None
+        self.start_y = None
         self._is_drawing = False
         self._drag_mode = None
+        self._move_drag_started = False
+        self._last_click_info = None
         self.drawing_layers.clear()
         self._mosaic_refs.clear()
         self.full_screenshot = None

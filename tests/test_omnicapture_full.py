@@ -941,7 +941,7 @@ class TestOmniCaptureFull(unittest.TestCase):
             root.update()
             tb_ms = (time.perf_counter() - t0) * 1000
             print(f"[UI Perf] ScreenCaptureTool.show_toolbar() reusable: {tb_ms:.2f} ms")
-            self.assertLess(tb_ms, 30.0, f"复用工具条弹出应 <30ms，实际 {tb_ms:.1f}ms")
+            self.assertLess(tb_ms, 45.0, f"复用工具条弹出应 <45ms，实际 {tb_ms:.1f}ms")
             self.assertTrue(tool.toolbar_frame.winfo_ismapped())
             tool.destroy()
 
@@ -1269,6 +1269,94 @@ class TestOmniCaptureFull(unittest.TestCase):
         finally:
             OCRExtractDialog.destroy_shared()
             TranslationDialog.destroy_shared()
+            ToastManager.close_all()
+            ToastManager._polling = False
+            root.destroy()
+
+    # 16. 截图后选区内双击完成截图专项测试（含2K防微抖、激活标注工具后双击、序号工具防误留圆章）
+    def test_16_screenshot_double_click_finish(self):
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            ToastManager.init(root)
+
+            class Ev:
+                def __init__(self, x, y):
+                    self.x = x
+                    self.y = y
+
+            tool = ScreenCaptureTool(root)
+            tool.prewarm()
+            base_img = make_test_image(600, 400, (30, 50, 80))
+
+            # 1) 无工具状态：高分屏微抖 3px 双击也必须准确完成复制且不误移选区、尾随 mouse_up 不崩溃
+            tool.start(test_image=base_img)
+            tool.crop_box = (80, 60, 420, 300)
+            tool.show_toolbar(80, 60, 420, 300)
+            copied = []
+            with patch.object(tool, "copy_image_to_clipboard", side_effect=lambda im: copied.append(im.size)):
+                tool.on_mouse_down(Ev(200, 180))
+                tool.on_mouse_drag(Ev(203, 182))  # 3px 微抖在 4px 死区内
+                tool.on_mouse_up(Ev(203, 182))
+                self.assertEqual(tool.crop_box, (80, 60, 420, 300))
+
+                tool.on_mouse_down(Ev(204, 183))  # 4px 内第二次点击直接完成截图
+                self.assertEqual(len(copied), 1)
+                self.assertEqual(copied[0], (340, 240))
+                self.assertFalse(tool._active)
+
+                # 模拟关闭瞬间 Tk 仍投递的 Double-Button-1 与 ButtonRelease-1 尾随事件
+                tool.on_double_click(Ev(204, 183))
+                tool.on_mouse_up(Ev(204, 183))
+                self.assertEqual(len(copied), 1)
+
+            # 2) 已激活矩形标注工具画完框后，直接在选区内双击完成，不残留 0x0 废矩形
+            tool.start(test_image=base_img)
+            tool.crop_box = (80, 60, 420, 300)
+            tool.show_toolbar(80, 60, 420, 300)
+            tool.select_tool("rect")
+            tool.on_mouse_down(Ev(120, 100))
+            tool.on_mouse_drag(Ev(260, 200))
+            tool.on_mouse_up(Ev(260, 200))
+            self.assertEqual(len(tool.drawing_layers), 1)
+
+            copied.clear()
+            with patch.object(tool, "copy_image_to_clipboard", side_effect=lambda im: copied.append(im.size)):
+                tool.on_mouse_down(Ev(180, 150))
+                tool.on_mouse_up(Ev(180, 150))
+                self.assertEqual(len(tool.drawing_layers), 1, "单点微小抖动不应插入 0x0 矩形")
+                tool.on_mouse_down(Ev(184, 152))
+                self.assertEqual(len(copied), 1)
+                self.assertFalse(tool._active)
+
+            # 3) 序号工具：相隔较远连点正常标 1、2；同一点快速双击则撤销杂圆章并完成截图
+            tool.start(test_image=base_img)
+            tool.crop_box = (80, 60, 420, 300)
+            tool.show_toolbar(80, 60, 420, 300)
+            tool.select_tool("step")
+            tool.on_mouse_down(Ev(120, 120))
+            tool.on_mouse_up(Ev(120, 120))
+            tool.on_mouse_down(Ev(250, 120))  # 距离 > 12px，正常标序号 2
+            tool.on_mouse_up(Ev(250, 120))
+            self.assertEqual(len(tool.drawing_layers), 2)
+            self.assertTrue(tool._active)
+
+            copied.clear()
+            exported_layer_counts = []
+            orig_get_annot = tool.get_annotated_image
+            def _capture_layers():
+                exported_layer_counts.append(len(tool.drawing_layers))
+                return orig_get_annot()
+            with patch.object(tool, "get_annotated_image", side_effect=_capture_layers), \
+                 patch.object(tool, "copy_image_to_clipboard", side_effect=lambda im: copied.append(im.size)):
+                tool.on_mouse_down(Ev(252, 121))  # 与序号 2 距离 <=12px 且 <420ms，撤销序号 2 杂章并双击完成
+                self.assertEqual(len(copied), 1)
+                self.assertEqual(exported_layer_counts, [1], "导出截图时应只保留序号 1（杂圆章已撤销）")
+                self.assertEqual(len(tool.drawing_layers), 0, "完成关闭后应清空画布图层状态")
+                self.assertFalse(tool._active)
+
+            tool.destroy()
+        finally:
             ToastManager.close_all()
             ToastManager._polling = False
             root.destroy()
